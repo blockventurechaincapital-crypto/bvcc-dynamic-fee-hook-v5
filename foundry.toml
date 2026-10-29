@@ -5,9 +5,16 @@ ffi = true
 fs_permissions = [{access = "read-write", path = ".forge-snapshots/"}]
 libs = ["lib"]
 out = "out"
-solc_version = "0.8.30"
 src = "src"
-via_ir = false
+# The hook needs via-IR (stack too deep without it) and the optimizer to stay
+# under the 24,576-byte contract size limit.
+solc_version = "0.8.26"
+via_ir = true
+optimizer = true
+optimizer_runs = 200
+
+[profile.ci]
+fuzz = { runs = 1000 }
 
 [lint]
 exclude_lints = ["screaming-snake-case-immutable", "screaming-snake-case-const"]

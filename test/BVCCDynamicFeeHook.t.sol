@@ -40,7 +40,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         address hookAddress = address(flags);
 
         deployCodeTo(
-            "BVCCDynamicFeeHook_v4.3.sol",
+            "BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook",
             abi.encode(manager, admin),
             hookAddress
         );

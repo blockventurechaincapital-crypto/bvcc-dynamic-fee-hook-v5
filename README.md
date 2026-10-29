@@ -1,194 +1,153 @@
-# BVCC Dynamic Fee Hook v4.3
+# BVCC Dynamic Fee Hook v5
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Solidity](https://img.shields.io/badge/Solidity-0.8.26-blue.svg)](https://soliditylang.org/)
 [![Uniswap v4](https://img.shields.io/badge/Uniswap-v4-ff007a.svg)](https://uniswap.org/)
 
-Professional-grade Uniswap v4 hook for liquidity provider protection. Automatically increases fees during bot attacks , adjusts dynamically to volatility and volume conditions, penalizes rapid-fire swaps, and caps fees with circuit breakers.
+Uniswap v4 hook that protects liquidity providers. It adjusts the LP fee to market volatility and
+volume, charges a surcharge on swaps that reverse a recent price move, and keeps every fee under
+fixed caps.
 
-## 🚀 Deployed Networks
+> **Status: in development.** v5 is being built during the
+> [Uniswap Hook Incubator](https://atrium.academy/uniswap) (UHI11). It is not deployed and not
+> audited. The production version is
+> [v4.3](https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook).
 
-| Network | Hook Address | Status |
-|---------|--------------|--------|
-| BSC Mainnet | `0x8a36d8408F5285c3F81509947bc187b3c0eFD0C4` | ✅ Live |
-| Ethereum | `0xF9CED7D0F5292aF02385410Eda5B7570b10b50c4` | ✅ Live |
-| Arbitrum | `0x2097d7329389264a1542Ad50802bB0DE84a650c4` | ✅ Live |
-| Base | `0x2c56c1302B6224B2bB1906c46F554622e12F10C4` | ✅ Live |
+## What v5 changes
 
-## ✨ Features
+| Area | v5 |
+|------|----|
+| Fee model | One fee **F** per swap: LPs keep 90 % of F and the hook fee is 20 % of F (min 0.025 %), on top. |
+| Swapper cap | The swapper never pays more than **7.5 %** in total (LP fee + hook fee). |
+| Fee quote | `quoteSwapFee` returns the full cost of a swap before sending it. |
+| Reversal surcharge | Swaps that move the price back toward where it was a few blocks ago pay a surcharge. |
+| Volatility and volume | Work in every pool from the first swap, whatever the token decimals. |
+| Emergency mode | Turns off the variable parts of the fee and restores the pool exactly as it was. |
+| Pool type | Only pools created with a dynamic LP fee are accepted. |
 
-### 📊 Dynamic Fee System
-When gas is normal, calculates fees based on:
-- 15-minute and 1-hour volatility windows
-- Current volume relative to 24h rolling average
-- Multipliers combine: 0.8x to 5.6x range
+## How the fee works
 
-### 🤖 Anti-Bot Mechanism
-- **5-minute cooldown** between swaps per user
-- **+2.5% penalty** for rapid-fire swaps
-- Per-pool tracking with granular pause controls
+### Final fee F
 
-### 🔒 Security Features
-- **Circuit breaker**: 7.5% absolute maximum fee cap
-- **Emergency fee cap**: Configurable per-pool (default 1%)
-- **Role-based access control**: Separate admin, fee manager, pause manager roles
-- **Reentrancy protection**: All withdrawal functions protected
+```
+F = base fee × volatility multiplier × volume multiplier   (+ surcharges)
+LP fee   = 0.9 × F
+hook fee = max(F / 5, 0.025 %)
+swapper pays LP fee + hook fee ≤ 7.5 %
+```
 
-## 📋 Technical Specifications
+`MAX_FINAL_FEE = 68,181` ppm is the largest F that keeps the total under 7.5 %.
 
-| Parameter | Value |
-|-----------|-------|
-| Base Fee (default) | 0.025% |
-| Hook Fee | 0.01% |
-| Max Base Fee | 5% |
-| Absolute Max Fee | 7.5% |
-| Anti-Bot Penalty | 2.5% |
-| Cooldown Period | 5 minutes |
-| Volume Threshold | $20,000 |
+### Volatility
 
+The hook stores up to four price snapshots, at least 15 minutes apart. Each swap compares the
+current price with the newest and the oldest snapshot.
 
-### 🛡️ Gas-Based Emergency Fees
-Monitors network gas prices and automatically increases fees when bot activity spikes:
+| Price move (approx.) | Multiplier |
+|----------------------|------------|
+| < 0.6 % | ×0.8 |
+| 0.6 – 2 % | ×1 |
+| 2 – 4 % | ×2 |
+| > 4 % | ×4 |
 
-| Gas Level | Condition | Action | % max |
-|-----------|-----------|--------| ------- |
-| Normal | Low gas | Dynamic fees active |  1% Max
-| High | Elevated activity | 5.6x multiplier |  1% Max
-| Very High | Heavy congestion | 6.5x multiplier | 1% Max
-| Extreme | Bot war detected | 7.5x multiplier | 1% Max
+### Volume
 
-## 🔧 Installation
+Every swap is counted, always in token0 units, so both directions use the same unit. The current
+hour is compared with the average of the recorded hours. The multiplier (×0.8 to ×1.4) starts after
+6 hours of history.
+
+### Reversal surcharge
+
+The hook remembers the pool price at the start of each of the last 5 blocks. A swap that moves the
+price back toward one of those prices pays:
+
+| Distance the price had moved away | Surcharge |
+|-----------------------------------|-----------|
+| 300 – 10,000 ticks | +1 % |
+| > 10,000 ticks | +2.5 % |
+
+The surcharge is based on the farthest point reached, so splitting the reversal into smaller swaps
+does not avoid it. The 300-tick threshold can be set per pool between 100 and 1,000 ticks by the
+admin, with a 6-hour delay.
+
+### Anti-bot cooldown
+
+A second swap from the same `tx.origin` within 5 minutes pays +2.5 %.
+
+### Exact-output swaps
+
+The hook fee is charged in the input token, on the real input amount. It is held as PoolManager
+ERC-6909 claims until withdrawn.
+
+## Emergency mode
+
+`activateEmergencyMode(key)` keeps the pool working with the base fee and the hook fee only:
+no volatility, volume, gas or anti-bot fees. `deactivateEmergencyMode(key)` returns the pool to
+exactly the configuration it had before. The base fee and the hook fee cannot be paused.
+
+## Roadmap (UHI11)
+
+- [x] Fee model with LP share and swapper cap
+- [x] Full fee quote (`quoteSwapFee`)
+- [x] Reversal surcharge
+- [x] Emergency mode with exact restore
+- [x] Volume and volatility in every pool
+- [ ] Base fee set by the pool creator (0.01 – 2 %, 12-hour delay)
+- [ ] Admin base-fee changes with a delay
+- [ ] Single high-gas rule (base fee + 2 %)
+- [ ] Minimum liquidity range width and anti-JIT window
+
+## Build and test
+
 ```bash
-# Clone the repository
-git clone https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook.git
-cd bvcc-dynamic-fee-hook
-
-# Install dependencies
+git clone https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook-v5.git
+cd bvcc-dynamic-fee-hook-v5
 forge install
-
-# Build
-forge build --use 0.8.26
-
-# Run tests
-forge test --use 0.8.26
+forge build
+forge test
 ```
 
-## 🧪 Testing
-```bash
-# Run all tests
-forge test --use 0.8.26 -vvv
+The contract compiles with solc 0.8.26 and `via_ir` (set in `foundry.toml`).
 
-# Run specific test
-forge test --match-contract BVCCDynamicFeeHookTest --use 0.8.26 -vvv
+## Key functions
 
-# Gas report
-forge test --use 0.8.26 --gas-report
-```
-
-### Test Coverage
-
-| Category | Tests | Status |
-|----------|-------|--------|
-| Deployment | 2 | ✅ |
-| Fee Configuration | 4 | ✅ |
-| Emergency Fee Cap | 2 | ✅ |
-| Security Limits | 1 | ✅ |
-| Pause Controls | 3 | ✅ |
-| Swap Execution | 2 | ✅ |
-| Network Config | 3 | ✅ |
-| Pool Stats | 1 | ✅ |
-| Preview Fee | 1 | ✅ |
-
-## 🏗️ Architecture
-
-### Hook Permissions
 ```solidity
-Hooks.Permissions({
-    beforeInitialize: false,
-    afterInitialize: true,      // Auto-initialize dynamic config
-    beforeAddLiquidity: false,
-    afterAddLiquidity: false,
-    beforeRemoveLiquidity: false,
-    afterRemoveLiquidity: false,
-    beforeSwap: true,           // Calculate and apply dynamic fees
-    afterSwap: true,            // Collect hook fees, update tracking
-    beforeDonate: false,
-    afterDonate: false,
-    beforeSwapReturnDelta: false,
-    afterSwapReturnDelta: true  // Take hook fee from output
-})
+// Full cost of a swap: F, LP fee, hook fee, total and surcharges.
+function quoteSwapFee(PoolKey key, address user, bool zeroForOne) external view returns (
+    uint24 finalFee,
+    uint24 lpFeePpm,
+    uint256 hookPpm,
+    uint256 totalPpm,
+    uint24 cooldownPenalty,
+    uint24 reversalPenalty
+);
+
+// Emergency mode
+function activateEmergencyMode(PoolKey key) external;
+function deactivateEmergencyMode(PoolKey key) external;
+
+// Reversal threshold (applies after 6 hours)
+function scheduleReversalThreshold(PoolKey key, uint16 ticks) external;
 ```
 
-### Access Control Roles
+## Access control
 
 | Role | Permissions |
 |------|-------------|
-| `DEFAULT_ADMIN_ROLE` | Grant/revoke roles, set gas thresholds |
-| `FEE_MANAGER_ROLE` | Configure base fees, emergency caps, multipliers |
-| `HOOK_FEE_MANAGER_ROLE` | Withdraw accumulated hook fees |
-| `PAUSE_MANAGER_ROLE` | Pause/unpause individual features or all |
+| `DEFAULT_ADMIN_ROLE` | Grant and revoke roles, network gas settings |
+| `FEE_MANAGER_ROLE` | Base fees, emergency caps, reversal threshold |
+| `HOOK_FEE_MANAGER_ROLE` | Withdraw hook fees |
+| `PAUSE_MANAGER_ROLE` | Pause features, emergency mode |
 
-## 📖 Usage
+## License
 
-### Deploy a Pool with BVCC Hook
+MIT License. See [LICENSE](LICENSE).
 
-1. Go to [Uniswap v4 Pool Creation](https://app.uniswap.org/positions/create)
-2. Select your network and tokens
-3. Enable "Custom Hook" and enter the hook address for your network
-4. **Important**: Enable "Dynamic Fee" toggle
-5. Set your price range and add liquidity
+## Contributors
 
-### Key Functions
-```solidity
-// Preview fee before swap
-function previewFee(PoolKey key, address user) external view returns (
-    uint24 baseFee,
-    uint24 finalFee,
-    uint256 currentGas,
-    string memory gasLevel,
-    bool penaltyWouldApply,
-    bool dynamicActive,
-    string memory status
-);
+- **Rami8612**: lead developer
 
-// Get pool statistics
-function getPoolStats(PoolKey key) external view returns (
-    uint24 baseFee,
-    bool dynamicEnabled,
-    uint256 volume24h,
-    bool usingPreciseData,
-    uint256 snapshotCount,
-    uint256 currentGas,
-    string memory gasLevel
-);
-
-// Emergency controls
-function emergencyPauseAll(PoolKey key) external;
-function unpauseAll(PoolKey key) external;
-```
-
-## 🔐 Security
-
-- **Audited**: Internal security review completed via Slither
-- **Immutable limits**: Circuit breaker values are hardcoded constants
-- **Multi-sig recommended**: Use multi-sig for admin roles in production
-- **Tested**: Comprehensive test suite with 19 passing tests
-
-### Known Considerations
-
-1. Gas-based detection may have false positives during network congestion
-2. Anti-bot cooldown affects legitimate high-frequency traders
-3. Dynamic fees require sufficient volume history (6+ hours) for accuracy
-
-## 📄 License
-
-MIT License - see [LICENSE](LICENSE) for details.
-
-## 🤝 Contributors
-
-- **Rami8612** — Lead developer
-
-## 📞 Contact
+## Contact
 
 - **Email**: Contact@blockventurechaincapital.com
 - **Website**: [blockventurechaincapital.com](https://blockventurechaincapital.com/BVCC-hook.html)
@@ -196,4 +155,4 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ---
 
-**Built by [BlockVenture Chain Capital](https://blockventurechaincapital.com)** | Part of the BVCC research stack
+**Built by [BlockVenture Chain Capital](https://blockventurechaincapital.com)**
