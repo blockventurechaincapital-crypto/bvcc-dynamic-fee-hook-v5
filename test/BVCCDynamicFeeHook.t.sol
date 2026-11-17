@@ -34,7 +34,9 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
             Hooks.AFTER_INITIALIZE_FLAG |
             Hooks.BEFORE_SWAP_FLAG |
             Hooks.AFTER_SWAP_FLAG |
-            Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG
+            Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.AFTER_ADD_LIQUIDITY_FLAG
+                | Hooks.AFTER_REMOVE_LIQUIDITY_FLAG | Hooks.AFTER_ADD_LIQUIDITY_RETURNS_DELTA_FLAG
+                | Hooks.AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG
         );
 
         address hookAddress = address(flags);
@@ -45,6 +47,10 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
             hookAddress
         );
         hook = BVCCDynamicFeeHook(payable(hookAddress));
+        // v5 anti-JIT: these tests use 120-240 tick ranges; the default minimum is 400. Lower it
+        // to the smallest allowed value so the existing economics stay unchanged.
+        vm.prank(admin);
+        hook.setMinRangeWidth(100);
 
         // Initialize pool with hook
         (key,) = initPool(
@@ -71,8 +77,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
     // ============ DEPLOYMENT TESTS ============
 
     function test_HookDeployed() public view {
-        assertEq(hook.defaultBaseFee(), 250);
-        assertEq(hook.defaultEmergencyFeeCap(), 10_000);
+        assertEq(hook.getPoolBaseFee(key), 250);
     }
 
     function test_AdminRolesAssigned() public view {
@@ -86,40 +91,40 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
 
     function test_SetDefaultBaseFee() public {
         vm.prank(admin);
-        hook.setDefaultBaseFee(500);
-        assertEq(hook.defaultBaseFee(), 500);
+        hook.scheduleDefaultBaseFee(500);
+        assertEq(hook.getPoolBaseFee(key), 250, "not before 6 h");
+        vm.warp(block.timestamp + 6 hours);
+        hook.executeDefaultBaseFee();
+        assertEq(hook.getPoolBaseFee(key), 500);
     }
 
     function test_SetDefaultBaseFee_RevertIfTooHigh() public {
         vm.prank(admin);
-        vm.expectRevert("fee too high");
-        hook.setDefaultBaseFee(50_001);
+        vm.expectRevert("Base fee out of range");
+        hook.scheduleDefaultBaseFee(20_001);
     }
 
     function test_SetDefaultBaseFee_RevertIfZero() public {
         vm.prank(admin);
-        vm.expectRevert("fee cannot be zero");
-        hook.setDefaultBaseFee(0);
+        vm.expectRevert("Base fee out of range");
+        hook.scheduleDefaultBaseFee(0);
     }
 
     function test_SetDefaultBaseFee_RevertIfNotAdmin() public {
         vm.prank(user1);
-        vm.expectRevert();
-        hook.setDefaultBaseFee(500);
+        vm.expectRevert("Only admin");
+        hook.scheduleDefaultBaseFee(500);
     }
 
-    // ============ EMERGENCY FEE CAP TESTS ============
+    // ============ GAS MULTIPLIERS ============
 
-    function test_SetDefaultEmergencyFeeCap() public {
-        vm.prank(admin);
-        hook.setDefaultEmergencyFeeCap(20_000);
-        assertEq(hook.defaultEmergencyFeeCap(), 20_000);
-    }
-
-    function test_SetDefaultEmergencyFeeCap_RevertIfZero() public {
-        vm.prank(admin);
-        vm.expectRevert("cap cannot be zero");
-        hook.setDefaultEmergencyFeeCap(0);
+    /// Gas multipliers cannot go below x5.6, the largest dynamic multiplier.
+    function test_GasMultipliersHaveFloor() public {
+        vm.startPrank(admin);
+        vm.expectRevert(bytes("Min x5.6"));
+        hook.setEmergencyMultipliers(55_999, 65_000, 75_000);
+        hook.setEmergencyMultipliers(56_000, 60_000, 70_000);
+        vm.stopPrank();
     }
 
     // ============ SECURITY LIMITS TESTS ============
@@ -127,13 +132,17 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
     function test_GetSecurityLimits() public view {
         (
             uint24 maxBaseFee,
-            uint24 absoluteMaxFee,
+            uint24 maxFinalFee,
+            uint24 maxSwapperFee,
             uint24 penaltyFee,
             uint256 cooldownSeconds
         ) = hook.getSecurityLimits();
 
-        assertEq(maxBaseFee, 50_000);
-        assertEq(absoluteMaxFee, 75_000);
+        assertEq(maxBaseFee, 20_000); // v5: base fee 0.01 %-2 %
+        assertEq(maxFinalFee, 68_181);
+        assertEq(maxSwapperFee, 75_000);
+        // At max F the swapper's total stays within 7.5 %.
+        assertLe(uint256(maxFinalFee) * 9 / 10 + uint256(maxFinalFee) / 5, maxSwapperFee);
         assertEq(penaltyFee, 25_000);
         assertEq(cooldownSeconds, 300);
     }
@@ -149,23 +158,14 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         assertTrue(dynamicEnabled); // enabled flag stays true, but pausedDynamicFees is set
     }
 
-    function test_EmergencyPauseAll() public {
+    function test_EmergencyModeKeepsEnabledAndTurnsDynamicOff() public {
         vm.prank(admin);
-        hook.emergencyPauseAll(key);
-
-        // After emergency pause, dynamicEnabled should be false
+        hook.activateEmergencyMode(key);
+        assertTrue(hook.emergencyMode(key.toId()));
         (,bool dynamicEnabled,,,,, ) = hook.getPoolStats(key);
-        assertFalse(dynamicEnabled);
-    }
-
-    function test_UnpauseAll() public {
-        vm.startPrank(admin);
-        hook.emergencyPauseAll(key);
-        hook.unpauseAll(key);
-        vm.stopPrank();
-
-        // Note: unpauseAll doesn't re-enable the main 'enabled' flag
-        // It only unpauses the individual pause flags
+        assertTrue(dynamicEnabled, "configuration untouched");
+        (,,,,, bool dynamicActive,) = hook.previewFee(key, address(this));
+        assertFalse(dynamicActive, "dynamic fee off during emergency");
     }
 
     // ============ SWAP TESTS ============
@@ -254,6 +254,6 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         assertTrue(bytes(gasLevel).length > 0);
         // penaltyWouldApply puede ser true o false dependiendo del estado
         assertTrue(dynamicActive);
-        assertTrue(bytes(status).length > 0);
+        assertEq(bytes(status).length, 0); // v5: kept for the ABI, always empty
     }
 }
