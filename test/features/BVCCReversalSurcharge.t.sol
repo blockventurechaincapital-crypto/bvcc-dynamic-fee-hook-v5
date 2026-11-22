@@ -33,7 +33,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
     uint128 internal constant FULL_LIQUIDITY = 0.01 ether;
     uint256 internal constant OPEN_INPUT0 = 1 ether;
     uint256 internal constant VICTIM_INPUT0 = 0.1 ether;
-    uint24 internal constant BASE = 250;
+    uint24 internal constant BASE = 2500;
 
     PoolKey internal h13Key;
     PoolId internal h13Id;
@@ -174,7 +174,8 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
 
     /// @dev Expected LP fee from the hook's own views; checked against the PoolManager event.
     function _expectedFee(address origin, bool zeroForOne) internal view returns (uint24) {
-        (, uint24 previewed,,,,,) = hook.previewFee(h13Key, origin);
+        (uint24 previewed,,,,, uint24 quotedRev) = hook.quoteSwapFee(h13Key, origin, zeroForOne);
+        previewed -= quotedRev; // F before the reversal surcharge (exact below the cap)
         (uint24 reversal,) = hook.previewReversalPenalty(h13Key, zeroForOne);
         uint256 total = uint256(previewed) + reversal;
         return _lp(total > 68_181 ? 68_181 : total);
@@ -189,7 +190,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         MockERC20 tout = zeroForOne ? token1 : token0;
         uint256 inBefore = tin.balanceOf(payer);
         uint256 outBefore = tout.balanceOf(payer);
-        uint256 hookBefore = tout.balanceOf(address(hook));
+        uint256 hookBefore = hook.accruedInputClaimFees(address(tout)); // fee kept as claims
         leg.tickBefore = _tick();
         vm.recordLogs();
         vm.prank(payer, origin);
@@ -204,7 +205,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         leg.tickAfter = _tick();
         leg.input = inBefore - tin.balanceOf(payer);
         leg.output = tout.balanceOf(payer) - outBefore;
-        leg.hookFee = tout.balanceOf(address(hook)) - hookBefore;
+        leg.hookFee = hook.accruedInputClaimFees(address(tout)) - hookBefore;
         // The full quote must match what was charged: LP fee on input, hook fee on gross output.
         assertEq(quotedLp, leg.appliedFee, "quote LP fee != charged");
         assertEq(leg.hookFee, (leg.output + leg.hookFee) * quotedHookPpm / 1e6, "quote hook fee != charged");
@@ -227,7 +228,8 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
     }
 
     /// @dev open (BOT) -> victim -> close; returns bot PnL in token0 and the close leg.
-    function _sandwich(address closeOrigin, uint256 closeBlockDelay, bool withVictim)
+    ///      The close waits `closeDelaySecs`, with one block every 2 seconds (L2 cadence).
+    function _sandwich(address closeOrigin, uint256 closeDelaySecs, bool withVictim)
         internal
         returns (int256 pnl0, Leg memory open, Leg memory victim, Leg memory close)
     {
@@ -235,7 +237,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         uint256 bot1 = token1.balanceOf(BOT);
         open = _swap(BOT, BOT, true, OPEN_INPUT0);
         if (withVictim) victim = _swap(VICTIM, VICTIM, true, VICTIM_INPUT0);
-        if (closeBlockDelay > 0) _advance(closeBlockDelay, 12 * closeBlockDelay);
+        if (closeDelaySecs > 0) _advance(closeDelaySecs / 2 + 1, closeDelaySecs);
         close = _closeAll(closeOrigin, token1.balanceOf(BOT) - bot1);
         assertEq(token1.balanceOf(BOT), bot1, "token1 inventory closed");
         pnl0 = int256(token0.balanceOf(BOT)) - int256(bot0);
@@ -287,36 +289,73 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         assertEq(close.appliedFee, _lp(BASE + 25_000));
     }
 
-    // ------------------------------------------------------------------ window in blocks
+    // ------------------------------------------------------------------ window in seconds
 
-    function test_Reversal_closeFourBlocksLaterIsStillPenalized() public {
-        _setupOriginalPool();
-        (,,, Leg memory close) = _sandwich(OTHER_ORIGIN, 4, true);
-        assertEq(close.appliedFee, _lp(BASE + 25_000), "anchor of block N alive at N+4");
+    /// @dev Moves time to the given offset (0-11) inside a 12-second bucket, one block later.
+    function _alignInBucket(uint256 offset) internal {
+        uint256 target = (ts / 12 + 1) * 12 + offset;
+        _advance(1, target - ts);
+        assertEq(block.timestamp % 12, offset, "aligned");
     }
 
-    function test_Reversal_closeFiveBlocksLaterIsNotPenalized() public {
-        _setupOriginalPool();
-        (int256 pnl0,,, Leg memory close) = _sandwich(OTHER_ORIGIN, 5, true);
-        emit log_named_int("bot PnL token0 raw, close 5 blocks later (residual)", pnl0);
-        assertEq(close.appliedFee, _lp(BASE), "window is 5 blocks: N..N+4");
-    }
-
-    /// @notice A tumbling window would reset at the next window start; the sliding one keeps
-    ///         the anchor of block N even if other blocks with swaps come in between.
-    function test_Reversal_slidingWindowCannotBeResetByInterveningSwaps() public {
+    /// @notice Closing 5 blocks later on a 2-second chain (10 s) does not escape.
+    function test_Reversal_closeFiveFastBlocksLaterIsPenalized() public {
         _setupOriginalPool();
         uint256 bot1 = token1.balanceOf(BOT);
         _swap(BOT, BOT, true, OPEN_INPUT0);
-        for (uint256 i = 1; i <= 3; ++i) {
-            _advance(1, 12);
+        _swap(VICTIM, VICTIM, true, VICTIM_INPUT0);
+        _advance(5, 10);
+        Leg memory close = _closeAll(OTHER_ORIGIN, token1.balanceOf(BOT) - bot1);
+        assertEq(close.appliedFee, _lp(BASE + 25_000), "5 blocks in 10 s: anchor still alive");
+    }
+
+    /// @notice Many blocks inside 60 seconds (BNB-like cadence) do not expire the anchor.
+    function test_Reversal_closeManyBlocksWithin60sIsPenalized() public {
+        _setupOriginalPool();
+        uint256 bot1 = token1.balanceOf(BOT);
+        _alignInBucket(11); // open at the last second of its bucket: the tightest case
+        _swap(BOT, BOT, true, OPEN_INPUT0);
+        _swap(VICTIM, VICTIM, true, VICTIM_INPUT0);
+        _advance(80, 60);
+        Leg memory close = _closeAll(OTHER_ORIGIN, token1.balanceOf(BOT) - bot1);
+        assertEq(close.appliedFee, _lp(BASE + 25_000), "covered for at least 60 s");
+    }
+
+    /// @notice Coverage ends when the anchor's bucket is 6 buckets old (60-72 s after the move).
+    function test_Reversal_coverageEndsAfterSixBuckets() public {
+        _setupOriginalPool();
+        uint256 snap = vm.snapshotState();
+        uint256 bot1 = token1.balanceOf(BOT);
+        _alignInBucket(0); // open at the first second of its bucket: the longest case
+        _swap(BOT, BOT, true, OPEN_INPUT0);
+        _advance(30, 71); // last second of the 6th bucket
+        Leg memory inside = _closeAll(OTHER_ORIGIN, token1.balanceOf(BOT) - bot1);
+        assertEq(inside.appliedFee, _lp(BASE + 25_000), "71 s: still covered");
+
+        vm.revertToState(snap);
+        ts = vm.getBlockTimestamp();
+        bn = block.number;
+        _alignInBucket(0);
+        _swap(BOT, BOT, true, OPEN_INPUT0);
+        _advance(30, 72);
+        Leg memory outside = _closeAll(OTHER_ORIGIN, token1.balanceOf(BOT) - bot1);
+        assertEq(outside.appliedFee, _lp(BASE), "72 s: anchor expired");
+    }
+
+    /// @notice A sliding window: swaps in later buckets do not reset the older anchor.
+    function test_Reversal_slidingWindowCannotBeResetByInterveningSwaps() public {
+        _setupOriginalPool();
+        uint256 bot1 = token1.balanceOf(BOT);
+        _alignInBucket(11);
+        _swap(BOT, BOT, true, OPEN_INPUT0);
+        for (uint256 i = 1; i <= 4; ++i) {
+            _advance(6, 12);
             // Attacker-controlled dust swaps in the same direction to create new anchors.
             _swap(VICTIM, address(uint160(0xD000 + i)), true, 1e9);
         }
-        _advance(1, 12);
-        assertEq(bn, 104, "close at N+4");
+        _advance(6, 12); // 60 s after the open
         Leg memory close = _closeAll(OTHER_ORIGIN, token1.balanceOf(BOT) - bot1);
-        assertEq(close.appliedFee, _lp(BASE + 25_000), "block-N anchor still applies at N+4");
+        assertEq(close.appliedFee, _lp(BASE + 25_000), "first anchor still applies at +60 s");
     }
 
     /// @notice Splitting the close among many origins does not avoid the surcharge.
@@ -423,6 +462,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         vm.prank(admin);
         hook.scheduleBaseFee(h13Key, 20_000); // highest base fee (2 %), applies after 6 h
         _advance(1, 6 hours);
+        vm.prank(admin);
         hook.executeBaseFee(h13Key);
         uint256 bot1 = token1.balanceOf(BOT);
         _swap(BOT, BOT, true, OPEN_INPUT0);
@@ -432,8 +472,8 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
 
     // ------------------------------------------------------------------ fuzz: differential model
 
-    // Reference model: tick before the first swap of each block, written independently.
-    // Also every tick seen since (as a list), to take extremes by brute force.
+    // Reference model: tick before the first swap of each 12-second bucket, written
+    // independently. Also every tick seen since (as a list), to take extremes by brute force.
     mapping(uint256 => bool) internal refHasAnchor;
     mapping(uint256 => int24) internal refAnchor;
     uint256 internal refTier1 = 300;
@@ -442,8 +482,9 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
 
     function _refPenalty(int24 tick, bool zeroForOne) internal view returns (uint24) {
         uint256 maxDisp;
-        uint256 from = bn >= 4 ? bn - 4 : 0;
-        for (uint256 b = from; b <= bn; ++b) {
+        uint256 nowB = ts / 12;
+        uint256 from = nowB >= 5 ? nowB - 5 : 0;
+        for (uint256 b = from; b <= nowB; ++b) {
             if (!refHasAnchor[b]) continue;
             int256 a = refAnchor[b];
             bool toward = zeroForOne ? int256(tick) > a : int256(tick) < a;
@@ -472,21 +513,22 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         for (uint256 i; i < 24; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             if (r % 3 == 0) {
-                uint256 jump = (r >> 8) % 7; // 0..6 blocks, crosses the window edge
-                _advance(jump, 12 * jump + ((r >> 16) % 400));
+                uint256 jump = (r >> 8) % 7; // 0..6 blocks
+                _advance(jump, (r >> 16) % 90); // 0..89 s, crosses the 60-72 s window edge
             }
             address actor = actors[(r >> 24) % 4];
             bool zeroForOne = (r >> 32) % 2 == 0;
             uint256 amount = 1e12 + ((r >> 40) % 2 ether);
 
             int24 tick = _tick();
-            if (!refHasAnchor[bn]) {
-                refHasAnchor[bn] = true;
-                refAnchor[bn] = tick;
+            if (!refHasAnchor[ts / 12]) {
+                refHasAnchor[ts / 12] = true;
+                refAnchor[ts / 12] = tick;
             }
-            refSeenBlock.push(bn);
+            refSeenBlock.push(ts / 12);
             refSeenTick.push(tick);
-            (, uint24 previewed,,,,,) = hook.previewFee(h13Key, actor);
+            (uint24 previewed,,,,, uint24 quotedRev) = hook.quoteSwapFee(h13Key, actor, zeroForOne);
+            previewed -= quotedRev; // F before the reversal surcharge (exact below the cap)
             uint256 expected = uint256(previewed) + _refPenalty(tick, zeroForOne);
             if (expected > 68_181) expected = 68_181;
             expected = _lp(expected);
@@ -599,16 +641,14 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
 
     // ------------------------------------------------------------------ gas
 
-    /// @notice previewFee alone undercounts the close; quoteSwapFee gives the full cost.
+    /// @notice quoteSwapFee gives the full cost of a close, reversal surcharge included.
     function test_Reversal_quoteSwapFeeShowsFullCostOfClose() public {
         _setupOriginalPool();
         _swap(BOT, BOT, true, OPEN_INPUT0);
         _swap(VICTIM, VICTIM, true, VICTIM_INPUT0);
 
-        (, uint24 previewed,,,,,) = hook.previewFee(h13Key, OTHER_ORIGIN);
         (uint24 f, uint24 lp, uint256 hookPpm, uint256 total, uint24 cooldown, uint24 reversal) =
             hook.quoteSwapFee(h13Key, OTHER_ORIGIN, false);
-        assertEq(previewed, BASE, "previewFee has no direction, so no reversal surcharge");
         assertEq(cooldown, 0, "other origin has no cooldown");
         assertEq(reversal, 25_000, "tier-2 reversal");
         assertEq(f, BASE + 25_000, "F");
@@ -636,10 +676,10 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         assertEq(claim, (paid - claim) * hookPpm / 1e6, "hook claim = real input x quoted ppm");
     }
 
-    function test_Reversal_gasFirstAndLaterSwapInBlock() public {
+    function test_Reversal_gasFirstAndLaterSwapInBucket() public {
         _setupOriginalPool();
         _swap(VICTIM, VICTIM, true, 1e15); // warm pool state
-        _advance(1, 12);
+        _advance(1, 12); // next bucket
         uint256 g0 = gasleft();
         vm.prank(BOT, BOT);
         swap(h13Key, true, -int256(1e15), ZERO_BYTES);
@@ -648,7 +688,7 @@ contract BVCCReversalSurchargeTest is Test, Deployers {
         vm.prank(VICTIM, VICTIM);
         swap(h13Key, false, -int256(1e15), ZERO_BYTES);
         uint256 later = g0 - gasleft();
-        emit log_named_uint("gas, first swap in block (records anchor)", first);
-        emit log_named_uint("gas, later swap in same block", later);
+        emit log_named_uint("gas, first swap in bucket (records anchor)", first);
+        emit log_named_uint("gas, later swap in same bucket", later);
     }
 }

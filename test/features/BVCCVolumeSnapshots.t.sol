@@ -18,8 +18,8 @@ import {BVCCDynamicFeeHook} from "../../src/BVCCDynamicFeeHook.sol";
 /// @notice Volume and price snapshots: no raw-volume threshold and no lite mode.
 ///         - every swap is counted in volume, always in token0 units;
 ///         - price snapshots are taken in every pool (volatility works without a volume gate);
-///         - the volume multiplier starts after MIN_VOLUME_HOURS (6) hours of history, not ~30 h;
-///         - snapshot age is NOT limited (a slow 6 % move in 4 h is still volatile).
+///         - the volume multiplier builds up over MIN_VOLUME_HOURS (6) closed hours, not ~30 h;
+///         - snapshots lose weight with age: full up to 1 h, none from 2 h.
 contract BVCCVolumeSnapshotsTest is Test, Deployers {
     using PoolIdLibrary for PoolKey;
 
@@ -45,6 +45,9 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
         );
         deployCodeTo("BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook", abi.encode(manager, admin), address(flags));
         hook = BVCCDynamicFeeHook(payable(address(flags)));
+        // The test chain is not in the built-in list: give it the generic gas tiers.
+        vm.prank(admin);
+        hook.setNetworkGasThresholds(5 gwei, 10 gwei, 20 gwei);
         (pk, pid) = initPool(currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 60, SQRT_PRICE_1_1);
         modifyLiquidityRouter.modifyLiquidity(
             pk, ModifyLiquidityParams({tickLower: -6000, tickUpper: 6000, liquidityDelta: 1000 ether, salt: 0}), ZERO_BYTES
@@ -64,10 +67,10 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
     /// @dev Exact-input swap from a fresh tx.origin so cooldown never interferes.
     function _swap(PoolKey memory k, bool zeroForOne, uint256 amountIn) internal returns (BalanceDelta d) {
         address origin = address(uint160(0x5000 + originSeq++));
-        uint256 before0 = Currency.unwrap(k.currency0) == address(0) ? 0 : MockERC20(Currency.unwrap(k.currency0)).balanceOf(address(hook));
+        uint256 before0 = hook.accruedInputClaimFees(Currency.unwrap(k.currency0)); // fee kept as claims
         vm.prank(address(this), origin);
         d = swap(k, zeroForOne, -int256(amountIn), ZERO_BYTES);
-        lastHookFee0 = MockERC20(Currency.unwrap(k.currency0)).balanceOf(address(hook)) - before0;
+        lastHookFee0 = hook.accruedInputClaimFees(Currency.unwrap(k.currency0)) - before0;
     }
 
     uint256 internal lastHookFee0;
@@ -80,15 +83,18 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
     }
 
     function _vol(PoolId id) internal view returns (uint256 current, uint256 past, uint256 lastHour, uint8 hoursRec) {
-        (current, past, lastHour, hoursRec) = hook.poolVolumes(id);
+        (current, past, lastHour, hoursRec,) = hook.poolVolumes(id);
     }
 
     function _snapshots(PoolKey memory k) internal view returns (uint256 n) {
         (,,,, n,,) = hook.getPoolStats(k);
     }
 
+    /// @dev F before the reversal surcharge (exact below the cap).
     function _fee() internal view returns (uint24 f) {
-        (, f,,,,,) = hook.previewFee(pk, address(0xBEEF));
+        uint24 rev;
+        (f,,,,, rev) = hook.quoteSwapFee(pk, address(0xBEEF), true);
+        f -= rev;
     }
 
     // ------------------------------------------------------------------ every swap counts
@@ -105,7 +111,7 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
     /// Dust swaps with a zero hook fee are counted too.
     function test_Volume_dustSwapWithZeroHookFeeIsCounted() public {
         BalanceDelta d = _swap(pk, true, 1000);
-        assertEq(currency1.balanceOf(address(hook)), 0, "hook fee rounds to 0");
+        assertEq(hook.accruedInputClaimFees(Currency.unwrap(currency1)), 0, "hook fee rounds to 0");
         (uint256 current,,,) = _vol(pid);
         assertEq(current, _abs0(d));
         assertGt(current, 0);
@@ -114,6 +120,8 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
     /// Volume is counted at extreme gas too.
     function test_Volume_extremeGasSwapIsCounted() public {
         vm.txGasPrice(10_000 gwei);
+        (,,,,,, string memory level) = hook.getPoolStats(pk);
+        assertEq(keccak256(bytes(level)), keccak256("EXTREME"), "runs at the extreme tier");
         BalanceDelta d = _swap(pk, true, 0.01 ether);
         (uint256 current,,,) = _vol(pid);
         assertEq(current, _abs0(d));
@@ -179,16 +187,17 @@ contract BVCCVolumeSnapshotsTest is Test, Deployers {
         assertEq(moved, uint24(uint256(hook.getPoolBaseFee(pk)) * 4), "x4 band (volume still x1)");
     }
 
-    /// By design there is no maximum snapshot age. An old snapshot still counts in full.
+    /// A move during emergency mode is recent: it counts in full afterwards.
     function test_Snapshots_oldSnapshotStillCounts() public {
         _swap(pk, true, 0.001 ether); // snapshot at ~1:1
         _advance(1, 4 hours);
         vm.prank(admin);
-        hook.activateEmergencyMode(pk); // dynamic off, no new snapshots
+        hook.activateEmergencyMode(pk); // dynamic off, snapshots continue
         _swap(pk, false, 30 ether); // price moves ~6 % during the emergency
         vm.prank(admin);
         hook.deactivateEmergencyMode(pk);
-        assertEq(_fee(), uint24(uint256(hook.getPoolBaseFee(pk)) * 4), "move during emergency still charged");
+        // x4 volatility; volume x1.4 at 4/6 strength after 4 closed hours (x1.2666).
+        assertEq(_fee(), uint24((uint256(hook.getPoolBaseFee(pk)) * ((40_000 * 12_666) / 10_000)) / 10_000), "move during emergency still charged");
     }
 
     /// Snapshots cap at 4 and per-swap gas stays bounded now that

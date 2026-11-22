@@ -101,8 +101,9 @@ contract BVCCAntiJITTest is Test, Deployers {
         swap(pk, true, -int256(amountIn), ZERO_BYTES);
     }
 
+    /// @dev Claims the hook holds beyond its own swap fees (swap fees are claims too).
     function _claims(Currency c) internal view returns (uint256) {
-        return manager.balanceOf(address(hook), c.toId());
+        return manager.balanceOf(address(hook), c.toId()) - hook.accruedInputClaimFees(Currency.unwrap(c));
     }
 
     /// Sum of LiquidityPenaltyDonated amounts in the recorded logs.
@@ -448,6 +449,65 @@ contract BVCCAntiJITTest is Test, Deployers {
         hook.afterRemoveLiquidity(address(this), pk, p, BalanceDelta.wrap(0), BalanceDelta.wrap(0), ZERO_BYTES);
     }
 
+    // ------------------------------------------------------------------ window view
+
+    function _window(bytes32 salt, int24 lower, int24 upper) internal view returns (uint256 e, uint256 d0, uint256 d1) {
+        return hook.getLiquidityWindow(pid, address(modifyLiquidityNoChecks), lower, upper, salt);
+    }
+
+    function test_AntiJIT_windowView_neverAdded() public view {
+        (uint256 e, uint256 d0, uint256 d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(e + d0 + d1, 0);
+        (e,,) = hook.getLiquidityWindow(pid, address(0xBEEF), -6000, 6000, HONEST);
+        assertEq(e, 0, "other owner, same range and salt");
+    }
+
+    function test_AntiJIT_windowView_tracksAddDebtAndEnd() public {
+        _botAdd();
+        uint256 addedAt = ts;
+        (uint256 e, uint256 d0, uint256 d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(e, addedAt + WINDOW);
+        assertEq(d0 + d1, 0, "no debt before any collect");
+
+        _swap0(10 ether);
+        _advance(1, 60);
+        BalanceDelta collect = _modify(pk, BOT, BOT_LOWER, BOT_UPPER, 0);
+        (e, d0, d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(e, addedAt + WINDOW, "collect does not restart the window");
+        assertEq(d0, uint256(int256(collect.amount0())), "collected fees are debt");
+        assertEq(d1, uint256(int256(collect.amount1())));
+
+        _advance(1, WINDOW - 61);
+        (, d0,) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertGt(d0, 0, "last second of the window");
+        _advance(1, 1);
+        (e, d0, d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(e, addedAt + WINDOW);
+        assertEq(d0 + d1, 0, "debt dropped once the window ends");
+
+        _advance(1, 100);
+        _modify(pk, BOT, BOT_LOWER, BOT_UPPER, 1);
+        (e,,) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(e, ts + WINDOW, "add restarts the window");
+    }
+
+    /// With all fees collected, the view gives the exact penalty of an early exit.
+    function test_AntiJIT_windowView_predictsPenalty() public {
+        _botAdd();
+        _swap0(10 ether);
+        _modify(pk, BOT, BOT_LOWER, BOT_UPPER, 0);
+        _advance(1, 10 minutes);
+        (uint256 e, uint256 d0, uint256 d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        uint256 left = e - ts;
+        vm.recordLogs();
+        _botRemove();
+        (uint256 p0, uint256 p1,) = _donated(vm.getRecordedLogs());
+        assertEq(p0, d0 * left / WINDOW);
+        assertEq(p1, d1 * left / WINDOW);
+        (, d0, d1) = _window(BOT, BOT_LOWER, BOT_UPPER);
+        assertEq(d0 + d1, 0, "removal clears the debt");
+    }
+
     function test_AntiJIT_permissions() public view {
         Hooks.Permissions memory perm = hook.getHookPermissions();
         assertTrue(perm.beforeAddLiquidity);
@@ -744,5 +804,19 @@ contract BVCCAntiJITPositionManagerTest is BaseTest {
         uint256 cost1 = b1 - c1.balanceOfSelf();
         vm.revertToState(snap);
         _increase(id, 100 ether, cost0 + 1, cost1 + 1);
+    }
+
+    /// PositionManager positions: owner = PositionManager, salt = bytes32(tokenId).
+    function test_AntiJIT_posm_windowViewByTokenId() public {
+        uint256 id = _mint(-240, 240, 10_000 ether);
+        uint256 mintedAt = block.timestamp;
+        _swap(10 ether, true);
+        (uint256 fees0,) = _collect(id);
+        (uint256 e, uint256 d0,) =
+            hook.getLiquidityWindow(key.toId(), address(positionManager), -240, 240, bytes32(id));
+        assertEq(e, mintedAt + WINDOW);
+        assertEq(d0, fees0);
+        (e,,) = hook.getLiquidityWindow(key.toId(), address(positionManager), -240, 240, bytes32(id + 1));
+        assertEq(e, 0, "another tokenId has its own window");
     }
 }

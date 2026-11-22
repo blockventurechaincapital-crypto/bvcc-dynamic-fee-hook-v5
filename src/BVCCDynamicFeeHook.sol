@@ -17,14 +17,21 @@ import {AccessControl} from "@openzeppelin/access/AccessControl.sol";
 import {IERC20} from "@openzeppelin/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/utils/ReentrancyGuard.sol";
+import {Position} from "@uniswap/v4-core/src/libraries/Position.sol";
 import {BVCCLiquidityGuard} from "./BVCCLiquidityGuard.sol";
 import {BVCCFeeGovernance} from "./BVCCFeeGovernance.sol";
+
+/// @notice Uniswap v4 periphery routers expose the account that called them.
+interface IMsgSender {
+    function msgSender() external view returns (address);
+}
 
 /**
  * @title BVCC Dynamic Fee Hook v5
  * @author BlockVenture Chain Capital
- * @notice Advanced anti-bot hook for Uniswap v4 with intelligent fee dynamics
- * @dev Implements dynamic fees based on volatility, volume, and gas conditions
+ * @notice Uniswap v4 hook that protects LPs: dynamic LP fee, anti-bot surcharges, launch fee and
+ *         anti-JIT liquidity rules
+ * @dev LP fee from volatility, volume and gas level; see README.md
  */
 contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -70,11 +77,16 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     uint8 public constant MIN_VOLUME_HOURS = 6;
 
     // Reversal surcharge (no identity needed).
-    // An anchor is the pool tick before the first swap of each block; anchors live 5 blocks
-    // (the current block and the 4 previous ones). A swap that moves the price back toward
-    // an anchor pays a surcharge based on the farthest the price went from that anchor since
-    // then (not where it is now), so splitting the reversal does not avoid the surcharge.
-    uint256 public constant REVERSAL_WINDOW_BLOCKS = 5;
+    // Time runs in 12-second buckets. An anchor is the pool tick before the first swap of each
+    // bucket; anchors live 6 buckets (the current one and the 5 previous ones), so a move stays
+    // covered for at least 60 seconds (at most 72) on every chain, whatever its block time. A
+    // swap that moves the price back toward an anchor pays a surcharge based on the farthest
+    // the price went from that anchor since then (not where it is now), so splitting the
+    // reversal does not avoid the surcharge.
+    uint256 public constant REVERSAL_BUCKET_SECONDS = 12;
+    // The window length is fixed by the packing below (6 entries, MASK_VALID = 0x3f), not by this
+    // constant alone: change all of them together.
+    uint256 public constant REVERSAL_WINDOW_BUCKETS = 6;
     uint256 public constant REVERSAL_TIER1_TICKS = 300; // default per pool
     uint256 public constant MIN_REVERSAL_TIER1_TICKS = 100; // admin range per pool: 100-1,000
     uint256 public constant MAX_REVERSAL_TIER1_TICKS = 1_000;
@@ -83,14 +95,15 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     uint24 public constant REVERSAL_TIER1_FEE = 10_000;
     uint24 public constant REVERSAL_TIER2_FEE = 25_000;
     // Window layout (2 slots per pool). Entry = anchor | low << 24 | high << 48 (int24 each),
-    // 72 bits; entry `age` is the block (lastBlock - age). Slot 0: ages 0-2. Slot 1: ages 3-4,
-    // validity mask at bit 144, lastBlock at bit 160. Invalid entries are always zero.
+    // 72 bits; entry `age` is the bucket (lastBucket - age). Slot 0: ages 0-2. Slot 1: ages 3-5,
+    // validity mask at bit 216, lastBucket at bit 222. Invalid entries are always zero.
     uint256 private constant ENTRY_BITS = 72;
     uint256 private constant MASK_SLOT0 = (uint256(1) << 216) - 1;
-    uint256 private constant MASK_SLOT1 = (uint256(1) << 144) - 1;
+    uint256 private constant MASK_SLOT1 = (uint256(1) << 216) - 1;
     uint256 private constant MASK_TICK = 0xffffff;
-    uint256 private constant WINDOW_VALID_SHIFT = 144;
-    uint256 private constant WINDOW_BLOCK_SHIFT = 160;
+    uint256 private constant MASK_VALID = 0x3f;
+    uint256 private constant WINDOW_VALID_SHIFT = 216;
+    uint256 private constant WINDOW_BUCKET_SHIFT = 222;
 
     struct NetworkConfig {
         uint256 normalGasThreshold;
@@ -131,9 +144,17 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         uint64 effectiveAt;
     }
 
+    /// @dev sqrtPriceX96 is the time-weighted average price since the previous snapshot, so a
+    ///      price held for one second barely moves it (the first snapshot holds the spot price).
     struct PriceSnapshot {
         uint160 sqrtPriceX96;
         uint256 timestamp;
+    }
+
+    /// @dev Sum of sqrtPriceX96 x seconds (wraps at 2^216; only differences are used).
+    struct PriceAccumulator {
+        uint216 cumulative;
+        uint40 lastTime;
     }
 
     struct VolumeData {
@@ -141,6 +162,8 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         uint256 hourlyVolumes24h;
         uint256 lastHourTimestamp;
         uint8 hoursRecorded;
+        /// @dev Volume of the hour before the current one; it fades out of the 60-minute window.
+        uint256 previousHourVolume;
     }
 
     mapping(uint256 => NetworkConfig) public networkConfigs;
@@ -150,13 +173,19 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     ///         restores the pool exactly as it was. See activateEmergencyMode.
     mapping(PoolId => bool) public emergencyMode;
     mapping(PoolId => PriceSnapshot[]) public priceHistory;
+    mapping(PoolId => PriceAccumulator) internal priceAccumulator;
+    mapping(PoolId => uint256) internal snapshotCumulative; // accumulator at the last snapshot
     mapping(PoolId => VolumeData) public poolVolumes;
     /// @dev Packed window. Slot 0: entries of age 0-2 (72 bits each). Slot 1: entries of
-    ///      age 3-4, validity mask at bit 144, block of age 0 at bit 160.
+    ///      age 3-5, validity mask at bit 216, bucket of age 0 at bit 222.
     mapping(PoolId => uint256[2]) internal reversalWindow;
+    /// @notice Routers whose msgSender() names the swapper for the cooldown (instead of tx.origin,
+    ///         which is shared by every user of an ERC-4337 bundler or a relayer).
+    mapping(address => bool) public trustedRouter;
     mapping(PoolId => PendingReversalThreshold) public pendingReversalThreshold;
 
-    // Exact-output hook fees stay as PoolManager ERC6909 claims until redemption.
+    // Hook fees (exact-input and exact-output) stay as PoolManager ERC6909 claims until redemption;
+    // withdrawHookFees / withdrawNative only recover tokens or ETH sent to the hook directly.
     mapping(address => uint256) public accruedInputClaimFees;
     bytes32 private pendingClaimRedemption;
 
@@ -189,9 +218,10 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     event ReversalThresholdSet(PoolId indexed poolId, uint16 ticks);
     event ReversalPenaltyApplied(PoolId indexed poolId, address indexed user, uint256 displacementTicks, uint24 penaltyFee);
     event MinRangeWidthSet(uint16 ticks);
+    event TrustedRouterSet(address indexed router, bool trusted);
 
     constructor(IPoolManager _poolManager, address admin) BaseHook(_poolManager) {
-        require(admin != address(0), "Invalid admin address");
+        require(admin != address(0), "Invalid admin");
         require(address(_poolManager) != address(0), "Invalid pool manager");
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
@@ -200,6 +230,75 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         _grantRole(PAUSE_MANAGER_ROLE, admin);
 
         _configureNetwork();
+        _configureRouters();
+    }
+
+    /// @dev Uniswap Universal Router versions of each listed chain, all checked on chain to point at
+    ///      that chain's v4 PoolManager and to expose msgSender(). Admin can add more later.
+    function _configureRouters() internal {
+        uint256 chainId = block.chainid;
+        if (chainId == 1) {
+            _trustRouter(0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af);
+            _trustRouter(0x4C82D1fBFe28C977cBB58D8C7FF8FCF9F70a2cCA);
+            _trustRouter(0x23617e59A5925b2A4Bf75d73ff6711cD0b29De85);
+            _trustRouter(0xab863E752Bf67D8DCDD929EaAe9Be9dc83Fb3BbB);
+        } else if (chainId == 10) {
+            _trustRouter(0x851116D9223fabED8E56C0E6b8Ad0c31d98B3507);
+            _trustRouter(0x8B844f885672f333Bc0042cB669255f93a4C1E6b);
+            _trustRouter(0xC09255D86DB563cBc11C2fCf4a0C512e160111B4);
+        } else if (chainId == 56 || chainId == 137) {
+            if (chainId == 56) _trustRouter(0x1906c1d672b88cD1B9aC7593301cA990F94Eae07);
+            else _trustRouter(0x1095692A6237d83C6a72F3F5eFEdb9A670C49223);
+            _trustRouter(0x8B844f885672f333Bc0042cB669255f93a4C1E6b);
+            _trustRouter(0xDc264714F68d84CF29BC605589405E78bDBE7C9f);
+        } else if (chainId == 130) {
+            _trustRouter(0xEf740bf23aCaE26f6492B10de645D6B98dC8Eaf3);
+            _trustRouter(0xFdf682F51FE81Aa4898F0AE2163d8A55c127fbC7);
+            _trustRouter(0xD1b797D92d87B688193A2B976eFc8D577D204343);
+        } else if (chainId == 8453) {
+            _trustRouter(0x6fF5693b99212Da76ad316178A184AB56D299b43);
+            _trustRouter(0xFdf682F51FE81Aa4898F0AE2163d8A55c127fbC7);
+            _trustRouter(0xd6145b2D3F379919E8CdEda7B97e37c4b2Ca9c40);
+            _trustRouter(0xBE2257d1aAfBE6B73F67A9ac971C2F0B344Bb3c5);
+        } else if (chainId == 42161) {
+            _trustRouter(0xA51afAFe0263b40EdaEf0Df8781eA9aa03E381a3);
+            _trustRouter(0x8B844f885672f333Bc0042cB669255f93a4C1E6b);
+            _trustRouter(0x2d01411773c8C24805306E89A41F7855C3c4Fe65);
+        } else if (chainId == 59144) {
+            _trustRouter(0x661E93cca42AfacB172121EF892830cA3b70F08d);
+            _trustRouter(0xBA548cE7A95f87Bc66a0C7c6eAB1e428735F8b57);
+            _trustRouter(0xDc264714F68d84CF29BC605589405E78bDBE7C9f);
+        } else if (chainId == 4663) {
+            _trustRouter(0x8876789976dEcBfCbBbe364623C63652db8C0904);
+            _trustRouter(0x204FAca1764B154221e35c0d20aBb3c525710498);
+        }
+    }
+
+    function _trustRouter(address router) private {
+        trustedRouter[router] = true;
+        emit TrustedRouterSet(router, true);
+    }
+
+    /// @dev Who the cooldown applies to. Through a trusted router: its msgSender() when that is
+    ///      tx.origin itself (an EOA calling the router), else the pair (msgSender, tx.origin), so
+    ///      users of one bundler (different accounts) and of one aggregator contract (different
+    ///      tx.origin) stay apart. To quote that pair, pass
+    ///      address(uint160(uint256(keccak256(abi.encode(account, origin))))). Anything else:
+    ///      tx.origin. The router is asked with a gas cap and its answer is checked, so a faulty
+    ///      router falls back to tx.origin instead of blocking swaps.
+    function _swapper(address sender) internal view returns (address) {
+        if (trustedRouter[sender]) {
+            (bool ok, bytes memory ret) =
+                sender.staticcall{gas: 10_000}(abi.encodeWithSelector(IMsgSender.msgSender.selector));
+            if (ok && ret.length == 32) {
+                uint256 account = abi.decode(ret, (uint256));
+                if (account == uint160(tx.origin)) return tx.origin;
+                if (account != 0 && account >> 160 == 0) {
+                    return address(uint160(uint256(keccak256(abi.encode(account, tx.origin)))));
+                }
+            }
+        }
+        return tx.origin;
     }
 
     /// @notice Allows contract to receive native tokens (ETH/BNB)
@@ -222,8 +321,8 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
                 extremeGasMultiplier: 75000,
                 isConfigured: true
             });
-        } else if (chainId == 42161) {
-            // Arbitrum
+        } else if (chainId == 42161 || chainId == 130 || chainId == 4663) {
+            // Arbitrum, Unichain, Robinhood Chain
             networkConfigs[chainId] = NetworkConfig({
                 normalGasThreshold: 0.5 gwei,
                 highGasThreshold: 1 gwei,
@@ -277,8 +376,19 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
                 extremeGasMultiplier: 75000,
                 isConfigured: true
             });
+        } else if (chainId == 59144) {
+            // Linea: Arbitrum thresholds x2
+            networkConfigs[chainId] = NetworkConfig({
+                normalGasThreshold: 1 gwei,
+                highGasThreshold: 2 gwei,
+                veryHighGasThreshold: 6 gwei,
+                highGasMultiplier: 56000,
+                veryHighGasMultiplier: 65000,
+                extremeGasMultiplier: 75000,
+                isConfigured: true
+            });
         } else {
-            // Default for unknown networks
+            // Unknown network: gas tiers stay off (normal gas) until the admin sets thresholds.
             networkConfigs[chainId] = NetworkConfig({
                 normalGasThreshold: 5 gwei,
                 highGasThreshold: 10 gwei,
@@ -349,10 +459,11 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
     // ============ FEE RULE ============
 
-    /// @dev Gas level: 0 normal, 1 high, 2 very high, 3 extreme. A chain with no gas settings
-    ///      (e.g. after a fork changes the chain id) counts as normal gas, never as fee 0.
+    /// @dev Gas level: 0 normal, 1 high, 2 very high, 3 extreme. A chain that is not configured
+    ///      (not in the built-in list and no thresholds set by the admin, or a chain id changed
+    ///      by a fork) counts as normal gas, never as fee 0.
     function _gasLevel(NetworkConfig memory n) internal view returns (uint8) {
-        if (n.highGasMultiplier == 0) return 0;
+        if (!n.isConfigured || n.highGasMultiplier == 0) return 0;
         uint256 g = tx.gasprice;
         if (g <= n.normalGasThreshold) return 0;
         if (g <= n.highGasThreshold) return 1;
@@ -405,16 +516,14 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     function _calculateVolatilityMultiplier(PoolId poolId, PoolDynamicConfig memory config) internal view returns (uint16) {
         PriceSnapshot[] memory snapshots = priceHistory[poolId];
         uint160 currentPrice = _getCurrentPrice(poolId);
-        uint256 volatility;
+        if (snapshots.length == 0) return config.volNormalMultiplier;
 
-        if (snapshots.length >= 4) {
-            uint256 vol15min = _calculateVolatility(currentPrice, snapshots[snapshots.length - 1].sqrtPriceX96);
-            uint256 vol1h = _calculateVolatility(currentPrice, snapshots[0].sqrtPriceX96);
-            volatility = (vol15min + vol1h) / 2;
-        } else if (snapshots.length > 0) {
-            volatility = _calculateVolatility(currentPrice, snapshots[snapshots.length - 1].sqrtPriceX96);
-        } else {
-            return config.volNormalMultiplier;
+        // The largest move against any snapshot: a new snapshot at the moved price (e.g. from a
+        // dust swap) cannot hide a move that an older snapshot still shows.
+        uint256 volatility;
+        for (uint256 i; i < snapshots.length; ++i) {
+            uint256 v = _agedVolatility(currentPrice, snapshots[i]);
+            if (v > volatility) volatility = v;
         }
 
         if (volatility < config.volLowThreshold) {
@@ -428,20 +537,38 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         }
     }
 
+    /// @dev The multiplier gains strength with each closed hour and acts in full from
+    ///      MIN_VOLUME_HOURS, so it never jumps from x1 to its full value at once.
     function _calculateVolumeMultiplier(PoolId poolId, PoolDynamicConfig memory config) internal view returns (uint16) {
-        VolumeData memory volumeData = poolVolumes[poolId];
+        VolumeData memory volumeData = _rolledVolume(poolVolumes[poolId]);
+        uint256 normal = config.volumeNormalMultiplier;
+        if (volumeData.lastHourTimestamp == 0) return uint16(normal); // no swap yet
 
-        if (volumeData.hoursRecorded < MIN_VOLUME_HOURS) {
-            return config.volumeNormalMultiplier;
-        }
+        // Decreases act at once (a quiet pool is cheap); increases gain strength 1/6 per
+        // closed hour up to the sixth, so a pool starting (or starting over) cannot jump.
+        uint256 closed = volumeData.hoursRecorded;
+        uint256 full = _fullVolumeMultiplier(volumeData, config);
+        if (full <= normal || closed >= MIN_VOLUME_HOURS) return uint16(full);
+        return uint16(normal + ((full - normal) * closed) / MIN_VOLUME_HOURS);
+    }
 
-        uint256 avg24h = volumeData.hourlyVolumes24h / uint256(volumeData.hoursRecorded);
+    /// @dev Multiplier for the last 60 minutes against the average of the closed hours.
+    ///      Call on a rolled state with at least one closed hour.
+    function _fullVolumeMultiplier(VolumeData memory volumeData, PoolDynamicConfig memory config)
+        internal
+        view
+        returns (uint16)
+    {
+        uint256 hrs = volumeData.hoursRecorded;
+        uint256 avg24h = hrs == 0 ? 0 : volumeData.hourlyVolumes24h / hrs;
+        uint256 recent = _recentVolume(volumeData);
 
+        // A day with no volume: calm if nothing traded in the last 60 min either.
         if (avg24h == 0) {
-            return config.volumeNormalMultiplier;
+            return recent == 0 ? config.volumeVeryLowMultiplier : config.volumeNormalMultiplier;
         }
 
-        uint256 volumeRatio = (volumeData.currentHourVolume * 10000) / avg24h;
+        uint256 volumeRatio = (recent * 10000) / avg24h;
 
         if (volumeRatio < config.volumeVeryLowRatio) {
             return config.volumeVeryLowMultiplier;
@@ -456,14 +583,15 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         }
     }
 
-    function _beforeSwap(address, PoolKey calldata key, SwapParams calldata params, bytes calldata) internal override returns (bytes4, BeforeSwapDelta, uint24) {
-        address user = tx.origin;
+    function _beforeSwap(address sender, PoolKey calldata key, SwapParams calldata params, bytes calldata) internal override returns (bytes4, BeforeSwapDelta, uint24) {
+        address user = _swapper(sender);
         PoolId poolId = key.toId();
 
         uint24 baseFee = BVCCFeeGovernance.baseFeeOf(poolId);
-        (uint24 finalFee, uint8 level, bool dynamicActive) = _ruleFee(poolId, baseFee);
-        // Snapshots in every pool, no raw-volume threshold.
-        if (dynamicActive) _updatePriceSnapshotIfNeeded(poolId);
+        (uint24 finalFee, uint8 level,) = _ruleFee(poolId, baseFee);
+        // Snapshots in every pool and on every swap (also at high gas and in emergency), so an
+        // old snapshot always means no swap since: price moves only through swaps.
+        _updatePriceSnapshotIfNeeded(poolId);
         if (block.timestamp - lastGasPriceCheck >= 60) {
             currentGasPrice = tx.gasprice;
             lastGasPriceCheck = block.timestamp;
@@ -594,6 +722,26 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         return BVCCLiquidityGuard.minWidthTicks();
     }
 
+    /// @notice Anti-JIT window of a position. For PositionManager positions, owner is the
+    ///         PositionManager and salt is bytes32(tokenId).
+    /// @return windowEndsAt When liquidity can be removed with no penalty (0 if none was ever added).
+    /// @return debt0 Fees already paid inside the current window (0 once it has ended). Removing
+    ///         before windowEndsAt pays (debt + uncollected fees) x time left / 30 min and clears
+    ///         the debt, even if only part of the liquidity is removed. The removal reverts if the
+    ///         principal withdrawn in a token is below the penalty in that token.
+    /// @return debt1 Same, in token1.
+    function getLiquidityWindow(PoolId poolId, address owner, int24 tickLower, int24 tickUpper, bytes32 salt)
+        external
+        view
+        returns (uint256 windowEndsAt, uint256 debt0, uint256 debt1)
+    {
+        BVCCLiquidityGuard.JitPosition memory p =
+            BVCCLiquidityGuard.position(poolId, Position.calculatePositionKey(owner, tickLower, tickUpper, salt));
+        if (p.lastAddedAt == 0) return (0, 0, 0);
+        windowEndsAt = uint256(p.lastAddedAt) + BVCCLiquidityGuard.WINDOW;
+        if (block.timestamp < windowEndsAt) (debt0, debt1) = (p.debt0, p.debt1);
+    }
+
     // BaseHook has already checked that the caller is the PoolManager.
     function _beforeAddLiquidity(address, PoolKey calldata, ModifyLiquidityParams calldata, bytes calldata)
         internal
@@ -640,15 +788,17 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         }
     }
 
-    /// @dev Ages the window to the current block, records `currentTick` as this block's anchor
-    ///      if it is the first swap in it, and widens this block's low/high with it. The tick
-    ///      after a swap is the tick before the next one, so every reached tick is seen.
+    /// @dev Ages the window to the current 12-second bucket, records `currentTick` as this
+    ///      bucket's anchor if it is the first swap in it, and widens this bucket's low/high
+    ///      with it. The tick after a swap is the tick before the next one, so every reached
+    ///      tick is seen.
     function _rollWindow(uint256 s0, uint256 s1, int24 currentTick) internal view returns (uint256, uint256) {
-        uint256 valid = (s1 >> WINDOW_VALID_SHIFT) & 0x1f;
-        uint256 lastBlock = s1 >> WINDOW_BLOCK_SHIFT;
+        uint256 valid = (s1 >> WINDOW_VALID_SHIFT) & MASK_VALID;
+        uint256 lastBucket = s1 >> WINDOW_BUCKET_SHIFT;
+        uint256 bucket = block.timestamp / REVERSAL_BUCKET_SECONDS;
         uint256 t = uint256(uint24(currentTick));
 
-        if (valid != 0 && lastBlock == block.number) {
+        if (valid != 0 && lastBucket == bucket) {
             if (currentTick < int24(uint24(s0 >> 24))) {
                 s0 = (s0 & ~(MASK_TICK << 24)) | (t << 24);
             } else if (currentTick > int24(uint24(s0 >> 48))) {
@@ -659,43 +809,43 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
         uint256 e0 = s0 & MASK_SLOT0;
         uint256 e1 = s1 & MASK_SLOT1;
-        if (valid == 0 || block.number < lastBlock || block.number - lastBlock >= REVERSAL_WINDOW_BLOCKS) {
+        if (valid == 0 || bucket < lastBucket || bucket - lastBucket >= REVERSAL_WINDOW_BUCKETS) {
             e0 = 0;
             e1 = 0;
             valid = 0;
         } else {
-            // Shift every entry `age` blocks older across the two words.
-            uint256 age = block.number - lastBlock;
+            // Shift every entry `age` buckets older across the two words.
+            uint256 age = bucket - lastBucket;
             uint256 bits = ENTRY_BITS * age;
             uint256 carry = bits <= 216 ? e0 >> (216 - bits) : e0 << (bits - 216);
             e1 = ((e1 << bits) | carry) & MASK_SLOT1;
             e0 = (e0 << bits) & MASK_SLOT0;
-            valid = (valid << age) & 0x1f;
+            valid = (valid << age) & MASK_VALID;
         }
 
         e0 |= t | (t << 24) | (t << 48);
         valid |= 1;
-        return (e0, e1 | (valid << WINDOW_VALID_SHIFT) | (block.number << WINDOW_BLOCK_SHIFT));
+        return (e0, e1 | (valid << WINDOW_VALID_SHIFT) | (bucket << WINDOW_BUCKET_SHIFT));
     }
 
     /// @dev For every live anchor this swap moves back toward, the farthest the price went
-    ///      from it on that side since its block. Returns the surcharge for the largest one.
+    ///      from it on that side since its bucket. Returns the surcharge for the largest one.
     function _reversalPenalty(uint256 s0, uint256 s1, int24 currentTick, bool zeroForOne, uint256 tier1Ticks)
         internal
         pure
         returns (uint24, uint256)
     {
-        uint256 valid = (s1 >> WINDOW_VALID_SHIFT) & 0x1f;
+        uint256 valid = (s1 >> WINDOW_VALID_SHIFT) & MASK_VALID;
         uint256 maxDisplacement;
         int24 runLow = type(int24).max;
         int24 runHigh = type(int24).min;
-        for (uint256 age; age < REVERSAL_WINDOW_BLOCKS; ++age) {
+        for (uint256 age; age < REVERSAL_WINDOW_BUCKETS; ++age) {
             if (valid & (uint256(1) << age) == 0) continue;
             uint256 e = age < 3 ? s0 >> (ENTRY_BITS * age) : s1 >> (ENTRY_BITS * (age - 3));
             int24 anchor = int24(uint24(e));
             int24 low = int24(uint24(e >> 24));
             int24 high = int24(uint24(e >> 48));
-            // Extremes over this anchor's block and every later block.
+            // Extremes over this anchor's bucket and every later bucket.
             if (low < runLow) runLow = low;
             if (high > runHigh) runHigh = high;
             uint256 displacement;
@@ -761,24 +911,14 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
         require(feeAmount <= ((uint256(1) << 127) - 1), "fee too large");
 
-        Currency feeCurrency;
-
-        if (isExactIn) {
-            feeCurrency = outputIsToken0 ? key.currency0 : key.currency1;
-        } else {
-            feeCurrency = inputIsToken0 ? key.currency0 : key.currency1;
-        }
-
-        if (isExactIn) {
-            poolManager.take(feeCurrency, address(this), feeAmount);
-        } else {
-            // Mint an internal claim before router settlement; PoolManager later nets this
-            // negative hook delta against the positive afterSwap return delta.
-            poolManager.mint(address(this), feeCurrency.toId(), feeAmount);
-            address token = Currency.unwrap(feeCurrency);
-            accruedInputClaimFees[token] += feeAmount;
-            emit InputClaimFeeAccrued(poolId, token, feeAmount);
-        }
+        // Both modes keep the fee as a PoolManager ERC6909 claim instead of a token transfer,
+        // so a token that blocks, pauses or limits transfers to the hook cannot make swaps revert.
+        // The mint's negative hook delta nets against the positive afterSwap return delta.
+        Currency feeCurrency = (isExactIn ? outputIsToken0 : inputIsToken0) ? key.currency0 : key.currency1;
+        poolManager.mint(address(this), feeCurrency.toId(), feeAmount);
+        address token = Currency.unwrap(feeCurrency);
+        accruedInputClaimFees[token] += feeAmount;
+        emit InputClaimFeeAccrued(poolId, token, feeAmount);
 
         return (BaseHook.afterSwap.selector, int128(int256(feeAmount)));
     }
@@ -786,6 +926,15 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     function _getCurrentPrice(PoolId poolId) internal view returns (uint160) {
         (uint160 sqrtPriceX96, , , ) = poolManager.getSlot0(poolId);
         return sqrtPriceX96;
+    }
+
+    /// @dev Price move since a snapshot, weighted by the snapshot's age: full up to 1 h, fading
+    ///      linearly to 0 at 2 h. A quiet pool is priced as calm; a recent move counts in full.
+    function _agedVolatility(uint160 currentPrice, PriceSnapshot memory s) internal view returns (uint256) {
+        uint256 age = block.timestamp - s.timestamp;
+        if (age >= 2 * HOUR_SECONDS) return 0;
+        uint256 v = _calculateVolatility(currentPrice, s.sqrtPriceX96);
+        return age <= HOUR_SECONDS ? v : (v * (2 * HOUR_SECONDS - age)) / HOUR_SECONDS;
     }
 
     function _calculateVolatility(uint160 currentPrice, uint160 historicPrice) internal pure returns (uint256) {
@@ -796,46 +945,98 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         return (priceDiff * 10000) / historicPrice;
     }
 
-    function _updatePriceSnapshotIfNeeded(PoolId poolId) internal {
-        PriceSnapshot[] storage snapshots = priceHistory[poolId];
-
-        if (snapshots.length > 0) {
-            if (block.timestamp - snapshots[snapshots.length - 1].timestamp < SNAPSHOT_INTERVAL) {
-                return;
+    /// @dev Adds the price held since the last swap to the accumulator. Price only changes
+    ///      through swaps, so the spot before this swap is the price of that whole period.
+    function _accumulatePrice(PoolId poolId, uint160 price) internal returns (uint216 cum) {
+        PriceAccumulator memory a = priceAccumulator[poolId];
+        cum = a.cumulative;
+        if (a.lastTime == block.timestamp) return cum;
+        if (a.lastTime != 0) {
+            unchecked {
+                cum += uint216(uint256(price) * (block.timestamp - a.lastTime));
             }
         }
+        priceAccumulator[poolId] = PriceAccumulator(cum, uint40(block.timestamp));
+    }
 
-        uint160 currentPrice = _getCurrentPrice(poolId);
+    function _updatePriceSnapshotIfNeeded(PoolId poolId) internal {
+        PriceSnapshot[] storage snapshots = priceHistory[poolId];
+        uint160 snapPrice = _getCurrentPrice(poolId);
+        uint256 n = snapshots.length;
+        uint256 sample = snapPrice;
+        uint256 elapsed;
+        if (n > 0) {
+            // Each sample counts at most 25 % (sqrt) per 15 min elapsed away from the last
+            // snapshot: a short spike outside the liquidity cannot drag the average, and after
+            // a quiet period the next snapshot still reaches the real price at once.
+            elapsed = block.timestamp - snapshots[n - 1].timestamp;
+            uint256 ref = snapshots[n - 1].sqrtPriceX96;
+            uint256 band = (ref * (elapsed < SNAPSHOT_INTERVAL ? SNAPSHOT_INTERVAL : elapsed)) / 3600;
+            if (sample > ref + band) sample = ref + band;
+            else if (sample + band < ref) sample = ref - band;
+        }
+        uint216 cum = _accumulatePrice(poolId, uint160(sample));
 
-        if (snapshots.length >= 4) {
-            for (uint i = 0; i < 3; i++) {
+        if (n > 0) {
+            if (elapsed < SNAPSHOT_INTERVAL) return;
+            // Average price since the previous snapshot.
+            unchecked {
+                snapPrice = uint160((cum - uint216(snapshotCumulative[poolId])) / elapsed);
+            }
+        }
+        snapshotCumulative[poolId] = cum;
+
+        if (n >= 4) {
+            for (uint256 i = 0; i < 3; i++) {
                 snapshots[i] = snapshots[i + 1];
             }
-            snapshots[3] = PriceSnapshot({sqrtPriceX96: currentPrice, timestamp: block.timestamp});
+            snapshots[3] = PriceSnapshot({sqrtPriceX96: snapPrice, timestamp: block.timestamp});
         } else {
-            snapshots.push(PriceSnapshot({sqrtPriceX96: currentPrice, timestamp: block.timestamp}));
+            snapshots.push(PriceSnapshot({sqrtPriceX96: snapPrice, timestamp: block.timestamp}));
         }
     }
 
-    function _updateVolumeTracking(PoolId poolId, uint256 swapAmount) internal {
-        VolumeData storage volumeData = poolVolumes[poolId];
-
-        // First swap of the pool opens the first hour; do not record an empty hour before it.
-        if (volumeData.lastHourTimestamp == 0) {
-            volumeData.lastHourTimestamp = block.timestamp;
-        } else if (block.timestamp - volumeData.lastHourTimestamp >= HOUR_SECONDS) {
-            volumeData.hourlyVolumes24h += volumeData.currentHourVolume;
-            volumeData.currentHourVolume = 0;
-            volumeData.lastHourTimestamp = block.timestamp;
-
-            if (volumeData.hoursRecorded < 24) {
-                volumeData.hoursRecorded++;
-            } else {
-                volumeData.hourlyVolumes24h = (volumeData.hourlyVolumes24h * 23) / 24;
+    /// @dev Volume state as of now. Every hour that has ended since lastHourTimestamp is closed:
+    ///      the hour in progress with its volume, each later hour with no swap as empty (they
+    ///      count in the 24 h average). More than 24 h with no swap starts over with no hours. Hours
+    ///      follow a fixed grid from the pool's first swap. At most 24 iterations.
+    function _rolledVolume(VolumeData memory v) internal view returns (VolumeData memory) {
+        if (v.lastHourTimestamp == 0) return v;
+        uint256 hoursPassed = (block.timestamp - v.lastHourTimestamp) / HOUR_SECONDS;
+        if (hoursPassed == 0) return v;
+        v.previousHourVolume = hoursPassed == 1 ? v.currentHourVolume : 0;
+        if (hoursPassed > 24) {
+            // Starts over like a new pool, so the next volume ramps up again.
+            v.hourlyVolumes24h = 0;
+            v.hoursRecorded = 0;
+        } else {
+            uint256 closing = v.currentHourVolume;
+            for (uint256 h; h < hoursPassed; ++h) {
+                v.hourlyVolumes24h += closing;
+                closing = 0;
+                if (v.hoursRecorded < 24) v.hoursRecorded++;
+                else v.hourlyVolumes24h = (v.hourlyVolumes24h * 23) / 24;
             }
         }
+        v.currentHourVolume = 0;
+        v.lastHourTimestamp += hoursPassed * HOUR_SECONDS;
+        return v;
+    }
 
-        volumeData.currentHourVolume += swapAmount;
+    /// @dev Volume of the last 60 minutes: the current hour plus the share of the previous hour
+    ///      still inside the window. Call on a rolled state.
+    function _recentVolume(VolumeData memory v) internal view returns (uint256) {
+        uint256 intoHour = block.timestamp - v.lastHourTimestamp;
+        return v.currentHourVolume + (v.previousHourVolume * (HOUR_SECONDS - intoHour)) / HOUR_SECONDS;
+    }
+
+    function _updateVolumeTracking(PoolId poolId, uint256 swapAmount) internal {
+        // First swap of the pool opens the first hour; do not record an empty hour before it.
+        VolumeData memory v = poolVolumes[poolId];
+        if (v.lastHourTimestamp == 0) v.lastHourTimestamp = block.timestamp;
+        else v = _rolledVolume(v);
+        v.currentHourVolume += swapAmount;
+        poolVolumes[poolId] = v;
     }
 
     // ============ FEE MANAGEMENT ============
@@ -985,6 +1186,15 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
     // ============ NETWORK CONFIG ============
 
+    /// @notice Adds or removes a router whose msgSender() identifies the swapper for the cooldown.
+    ///         Only add routers that return the account that called them (Uniswap v4 periphery).
+    function setTrustedRouter(address router, bool trusted) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        trustedRouter[router] = trusted;
+        emit TrustedRouterSet(router, trusted);
+    }
+
+    /// @notice Sets this chain's gas thresholds and marks it configured, which turns the gas tiers
+    ///         on for a chain outside the built-in list.
     function setNetworkGasThresholds(uint256 normalThreshold, uint256 highThreshold, uint256 veryHighThreshold) external onlyRole(DEFAULT_ADMIN_ROLE) {
         require(normalThreshold < highThreshold, "Invalid thresholds");
         require(highThreshold < veryHighThreshold, "Invalid thresholds");
@@ -995,6 +1205,7 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         config.normalGasThreshold = normalThreshold;
         config.highGasThreshold = highThreshold;
         config.veryHighGasThreshold = veryHighThreshold;
+        config.isConfigured = true;
 
         emit NetworkConfigUpdated(chainId);
     }
@@ -1017,19 +1228,19 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
     // ============ WITHDRAWALS ============
 
-    /// @notice Redeem exact-output input-currency fees held as PoolManager ERC6909 claims.
-    /// @dev Use a separate unlock because the input asset can be absent during afterSwap.
+    /// @notice Redeem hook fees, held as PoolManager ERC6909 claims (exact-input and exact-output).
+    /// @dev Separate unlock: PoolManager pays `to` directly, the hook never holds the tokens.
     function withdrawInputClaimFees(address token, address to, uint256 amount)
         external
         onlyRole(HOOK_FEE_MANAGER_ROLE)
         nonReentrant
     {
-        require(to != address(0), "Invalid recipient address");
-        require(amount > 0, "Amount must be > 0");
-        require(accruedInputClaimFees[token] >= amount, "Insufficient accrued claims");
+        require(to != address(0), "Invalid recipient");
+        require(amount > 0, "Zero amount");
+        require(accruedInputClaimFees[token] >= amount, "Low accrued claims");
 
         Currency currency = Currency.wrap(token);
-        require(poolManager.balanceOf(address(this), currency.toId()) >= amount, "Insufficient claim balance");
+        require(poolManager.balanceOf(address(this), currency.toId()) >= amount, "Low claim balance");
 
         bytes memory data = abi.encode(currency, to, amount);
         accruedInputClaimFees[token] -= amount;
@@ -1043,7 +1254,7 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     /// @dev PoolManager can call this only during this hook's authorized redemption unlock.
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         require(msg.sender == address(poolManager), "Only PoolManager");
-        require(pendingClaimRedemption != bytes32(0) && keccak256(data) == pendingClaimRedemption, "No redemption pending");
+        require(pendingClaimRedemption != bytes32(0) && keccak256(data) == pendingClaimRedemption, "Nothing to redeem");
 
         (Currency currency, address to, uint256 amount) = abi.decode(data, (Currency, address, uint256));
         poolManager.burn(address(this), currency.toId(), amount);
@@ -1053,9 +1264,9 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     }
 
     function withdrawHookFees(address token, address to, uint256 amount) external onlyRole(HOOK_FEE_MANAGER_ROLE) nonReentrant {
-        require(token != address(0), "Use withdrawNative for native token");
-        require(to != address(0), "Invalid recipient address");
-        require(amount > 0, "Amount must be > 0");
+        require(token != address(0), "Use withdrawNative");
+        require(to != address(0), "Invalid recipient");
+        require(amount > 0, "Zero amount");
 
         uint256 balance = IERC20(token).balanceOf(address(this));
         require(balance >= amount, "Insufficient balance");
@@ -1065,9 +1276,9 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
     }
 
     function withdrawNative(address to, uint256 amount) external onlyRole(HOOK_FEE_MANAGER_ROLE) nonReentrant {
-        require(to != address(0), "Invalid recipient address");
-        require(amount > 0, "Amount must be > 0");
-        require(address(this).balance >= amount, "Insufficient native balance");
+        require(to != address(0), "Invalid recipient");
+        require(amount > 0, "Zero amount");
+        require(address(this).balance >= amount, "Low native balance");
 
         (bool success, ) = to.call{value: amount}("");
         require(success, "Native transfer failed");
@@ -1079,25 +1290,6 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
     function getPoolBaseFee(PoolKey calldata key) external view returns (uint24) {
         return BVCCFeeGovernance.baseFeeOf(key.toId());
-    }
-
-    /// @notice F a swap would get now, before the reversal surcharge (it depends on direction).
-    /// @dev F is not what the swapper pays: LPs take 0.9F and the hook adds hookFeePpm(F).
-    ///      Use quoteSwapFee for the full cost. `status` is kept for ABI compatibility and is empty.
-    function previewFee(PoolKey calldata key, address user) external view returns (uint24 baseFee, uint24 finalFee, uint256 currentGas, string memory gasLevel, bool penaltyWouldApply, bool dynamicActive, string memory status) {
-        PoolId poolId = key.toId();
-        baseFee = BVCCFeeGovernance.baseFeeOf(poolId);
-        uint8 level;
-        (finalFee, level, dynamicActive) = _ruleFee(poolId, baseFee);
-        gasLevel = _levelName(level);
-        currentGas = tx.gasprice;
-
-        penaltyWouldApply = !_effectiveConfig(poolId).pausedAntiBot && (block.timestamp - lastSwapTimestamp[poolId][user] < COOLDOWN_SECONDS);
-        if (penaltyWouldApply) {
-            uint256 withPenalty = uint256(finalFee) + REPEAT_PENALTY_FEE;
-            finalFee = withPenalty > MAX_FINAL_FEE ? MAX_FINAL_FEE : uint24(withPenalty);
-        }
-        status;
     }
 
     /// @notice Full cost of a swap by `user` in `zeroForOne` direction if it ran now.
@@ -1143,7 +1335,6 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         totalPpm = uint256(lpFeePpm) + hookPpm;
     }
 
-
     function getPoolStats(PoolKey calldata key) external view returns (uint24 baseFee, bool dynamicEnabled, uint256 volume24h, bool usingPreciseData, uint256 snapshotCount, uint256 currentGas, string memory gasLevel) {
         PoolId poolId = key.toId();
         PoolDynamicConfig memory config = dynamicConfigs[poolId];
@@ -1151,10 +1342,10 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
 
         baseFee = BVCCFeeGovernance.baseFeeOf(poolId);
 
-        VolumeData memory volumeData = poolVolumes[poolId];
+        VolumeData memory volumeData = _rolledVolume(poolVolumes[poolId]);
         volume24h = volumeData.hourlyVolumes24h + volumeData.currentHourVolume;
 
-        // v5: no lite mode; true once the volume multiplier has enough history to act.
+        // v5: no lite mode; true once the volume multiplier acts at full strength.
         usingPreciseData = volumeData.hoursRecorded >= MIN_VOLUME_HOURS;
         snapshotCount = priceHistory[poolId].length;
 
@@ -1163,19 +1354,6 @@ contract BVCCDynamicFeeHook is BaseHook, AccessControl, ReentrancyGuard {
         gasLevel = _levelName(_gasLevel(netConfig));
 
         return (baseFee, config.enabled, volume24h, usingPreciseData, snapshotCount, currentGas, gasLevel);
-    }
-
-    function getCurrentNetworkConfig() external view returns (NetworkConfig memory) {
-        return networkConfigs[block.chainid];
-    }
-
-    /// @return maxBaseFee Max base fee (F before dynamic/gas changes and surcharges).
-    /// @return maxFinalFee Max F (MAX_FINAL_FEE).
-    /// @return maxSwapperFee Max total the swapper pays, LP fee + hook fee (MAX_SWAPPER_FEE).
-    /// @return penaltyFee Cooldown surcharge added to F.
-    /// @return cooldownSeconds Cooldown window per tx.origin.
-    function getSecurityLimits() external pure returns (uint24 maxBaseFee, uint24 maxFinalFee, uint24 maxSwapperFee, uint24 penaltyFee, uint256 cooldownSeconds) {
-        return (MAX_BASE_FEE, MAX_FINAL_FEE, MAX_SWAPPER_FEE, REPEAT_PENALTY_FEE, COOLDOWN_SECONDS);
     }
 
     function getNativeBalance() external view returns (uint256) {

@@ -65,7 +65,7 @@ contract ExtendedHandler is Test {
 
     // Unpacked reference model of the reversal window (differential check of the packing).
     struct Entry {
-        uint256 blockNo;
+        uint256 bucket; // block.timestamp / 12
         int24 anchor;
         int24 low;
         int24 high;
@@ -75,8 +75,8 @@ contract ExtendedHandler is Test {
     uint256 internal jitSalt;
 
     // Expected hook balances (hook fees only).
-    mapping(address => uint256) public expectedHookBal; // ERC20 / native, exact-input fees
-    mapping(address => uint256) public expectedHookClaims; // ERC-6909, exact-output fees
+    mapping(address => uint256) public expectedHookBal; // ERC20 / native sent to the hook directly (none)
+    mapping(address => uint256) public expectedHookClaims; // ERC-6909, all hook fees
 
     // ---------------- violations
     uint256 public quoteMismatch;
@@ -95,6 +95,8 @@ contract ExtendedHandler is Test {
     uint256 public solvencyFailure;
     uint256 public dustTooLarge;
     uint256 public maxDust;
+    /// Input paid by swappers per token; bounds the rounding dust Uniswap keeps (see _drainAll).
+    mapping(address => uint256) public swapInVolume;
     uint256 public dustToken;
     bytes public lastError;
 
@@ -292,12 +294,12 @@ contract ExtendedHandler is Test {
     function _modelRecord(uint256 p, int24 t) internal {
         Entry[] storage es = model[p];
         uint256 n = es.length;
-        if (n != 0 && es[n - 1].blockNo == block.number) {
+        if (n != 0 && es[n - 1].bucket == block.timestamp / 12) {
             if (t < es[n - 1].low) es[n - 1].low = t;
             else if (t > es[n - 1].high) es[n - 1].high = t;
             return;
         }
-        es.push(Entry(block.number, t, t, t));
+        es.push(Entry(block.timestamp / 12, t, t, t));
     }
 
     /// Reversal surcharge by the unpacked model, with `t` as the current tick.
@@ -307,14 +309,14 @@ contract ExtendedHandler is Test {
         int24 runHigh = t;
         bool currentSeen;
         uint256 maxD;
-        // The current block's entry is widened with t (as _rollWindow does).
+        // The current bucket's entry is widened with t (as _rollWindow does).
         for (uint256 k = es.length; k > 0; k--) {
             Entry memory e = es[k - 1];
-            if (block.number - e.blockNo >= 5) break;
+            if (block.timestamp / 12 - e.bucket >= 6) break;
             int24 anchor = e.anchor;
             if (e.low < runLow) runLow = e.low;
             if (e.high > runHigh) runHigh = e.high;
-            if (e.blockNo == block.number) currentSeen = true;
+            if (e.bucket == block.timestamp / 12) currentSeen = true;
             uint256 d;
             if (zeroForOne && t > anchor) d = uint256(int256(runHigh) - int256(anchor));
             else if (!zeroForOne && t < anchor) d = uint256(int256(anchor) - int256(runLow));
@@ -409,6 +411,9 @@ contract ExtendedHandler is Test {
         // Expected hook fee from the pool delta (before the hook delta).
         int128 outAmt = zeroForOne ? a1 : a0;
         int128 inAmt = zeroForOne ? a0 : a1;
+        if (inAmt < 0) {
+            swapInVolume[Currency.unwrap(zeroForOne ? key.currency0 : key.currency1)] += uint256(uint128(-inAmt));
+        }
         uint256 expected;
         address feeToken;
         if (outAmt > 0) {
@@ -420,14 +425,12 @@ contract ExtendedHandler is Test {
         }
         uint256[6] memory a = _hookBalances();
         for (uint256 t; t < 3; t++) {
-            uint256 wantBal = before[t] + (exactIn && feeToken == tokens[t] ? expected : 0);
-            uint256 wantClaim = before[3 + t] + (!exactIn && feeToken == tokens[t] ? expected : 0);
+            // Both modes keep the hook fee as ERC-6909 claims; token balances never move.
+            uint256 wantBal = before[t];
+            uint256 wantClaim = before[3 + t] + (feeToken == tokens[t] ? expected : 0);
             if (a[t] != wantBal || a[3 + t] != wantClaim) hookFeeMismatch++;
         }
-        if (expected > 0) {
-            if (exactIn) expectedHookBal[feeToken] += expected;
-            else expectedHookClaims[feeToken] += expected;
-        }
+        if (expected > 0) expectedHookClaims[feeToken] += expected;
     }
 
     /// The single gas rule, emergency mode and the caps, from the quote.
@@ -674,6 +677,7 @@ contract ExtendedHandler is Test {
         uint256 failures;
         uint256 dust;
         uint256 dustToken;
+        bool tooLarge;
         bytes err;
     }
 
@@ -689,7 +693,7 @@ contract ExtendedHandler is Test {
             lastError = s.err;
         }
         if (s.dust > maxDust) (maxDust, dustToken) = (s.dust, s.dustToken);
-        if (s.dust > 1e6) dustTooLarge++;
+        if (s.tooLarge) dustTooLarge++;
     }
 
     function _drainAll() internal returns (SolvencyResult memory s) {
@@ -732,6 +736,11 @@ contract ExtendedHandler is Test {
         for (uint256 t; t < 3; t++) {
             uint256 d = _bal(tokens[t], address(manager));
             if (d > s.dust) (s.dust, s.dustToken) = (d, t);
+            // Uniswap rounds swap steps in the pool's favour. With a near-empty range (a few wei
+            // of liquidity) pushed to an extreme price, that rounding alone leaves ~1e7 wei per
+            // 5e18 swapped, with or without a hook. Allow 1e6 wei plus 1 ppb of the swap input;
+            // a hook leak (fees are >= 100 ppm) is still far above this bound.
+            if (d > 1e6 + swapInVolume[tokens[t]] / 1e9) s.tooLarge = true;
         }
     }
 
@@ -755,6 +764,7 @@ contract ExtendedHandler is Test {
 /// Coverage columns: swaps;swaps P0;swaps P1 (ETH, 2%);swaps P2 (lazy);launch swaps;launch exact-out;launch swaps P2;high gas swaps;high gas capped base+2%;emergency swaps;emergency during launch;cooldown swaps;reversal tier1;reversal tier2;F at MAX_FINAL_FEE;base 2% swaps;native swaps;exact-out swaps;adds;exits in window penalised;exits in window reverted;exits after window;collects with debt;jit rounds;jit rounds with fees;jit leftovers;solvency checks;max dust;gas checks;base fee changes;emergency toggles;claim withdrawals
 contract BVCCInvariantsExtendedTest is Test, Deployers {
     using PoolIdLibrary for PoolKey;
+    using StateLibrary for IPoolManager;
 
     BVCCDynamicFeeHook internal hook;
     ExtendedHandler internal handler;
@@ -762,7 +772,6 @@ contract BVCCInvariantsExtendedTest is Test, Deployers {
     address internal admin = address(0xA11CE);
 
     function setUp() public {
-        vm.createDir(".forge-snapshots", true);
         vm.warp(1_000_000);
         vm.roll(100);
         vm.txGasPrice(1 gwei);
@@ -776,6 +785,9 @@ contract BVCCInvariantsExtendedTest is Test, Deployers {
         );
         deployCodeTo("BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook", abi.encode(manager, admin), address(flags));
         hook = BVCCDynamicFeeHook(payable(address(flags)));
+        // The test chain is not in the built-in list: give it the generic gas tiers.
+        vm.prank(admin);
+        hook.setNetworkGasThresholds(5 gwei, 10 gwei, 20 gwei);
         (pks[0],) = initPool(currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 60, SQRT_PRICE_1_1);
         (pks[1],) = initPool(
             CurrencyLibrary.ADDRESS_ZERO, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 60, SQRT_PRICE_1_1
@@ -786,6 +798,7 @@ contract BVCCInvariantsExtendedTest is Test, Deployers {
         vm.prank(admin);
         hook.scheduleBaseFee(pks[1], 20_000);
         vm.warp(block.timestamp + 6 hours);
+        vm.prank(admin);
         hook.executeBaseFee(pks[1]);
         assertEq(hook.getPoolBaseFee(pks[1]), 20_000);
 
@@ -820,6 +833,32 @@ contract BVCCInvariantsExtendedTest is Test, Deployers {
         sel[9] = ExtendedHandler.checkGasMonotonic.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: sel}));
+    }
+
+    /// Replay of a fuzzer sequence: a full-range position cut down to 2 wei of liquidity, then a
+    /// 4.8e18 swap that pushes the price to the far end. Uniswap's own rounding keeps ~5e6 wei in
+    /// the PoolManager; a pool with no hook keeps even more in the same sequence.
+    function test_nearEmptyRangeDustIsUniswapRounding() public {
+        handler.addLiquidity(376824645486098457752, 1221);
+        handler.exit(3405341920730130736064459, type(uint256).max - 2);
+        assertEq(manager.getLiquidity(pks[2].toId()), 2);
+        handler.swap(408614576, 8703406642803894480404359616294593);
+        handler.drainAndCheck();
+        assertEq(handler.solvencyFailure(), 0);
+        assertEq(handler.dustTooLarge(), 0);
+        uint256 hookDust = handler.maxDust();
+        assertGt(hookDust, 1e6, "above the old absolute bound");
+
+        MockERC20 t0 = MockERC20(Currency.unwrap(currency0));
+        uint256 pm0 = t0.balanceOf(address(manager));
+        (PoolKey memory k,) = initPool(currency0, currency1, IHooks(address(0)), 3000, 10, SQRT_PRICE_1_1);
+        int24 lo = TickMath.minUsableTick(10);
+        int24 hi = TickMath.maxUsableTick(10);
+        modifyLiquidityNoChecks.modifyLiquidity(k, ModifyLiquidityParams(lo, hi, 1e15, 0), "");
+        modifyLiquidityNoChecks.modifyLiquidity(k, ModifyLiquidityParams(lo, hi, -(1e15 - 2), 0), "");
+        swap(k, true, -int256(4812131142284132640), ZERO_BYTES);
+        modifyLiquidityNoChecks.modifyLiquidity(k, ModifyLiquidityParams(lo, hi, -2, 0), "");
+        assertGt(t0.balanceOf(address(manager)) - pm0, hookDust, "no-hook pool keeps more dust");
     }
 
     /// Smoke test: every action runs without reverting from a fresh state.
@@ -920,6 +959,7 @@ contract BVCCInvariantsExtendedTest is Test, Deployers {
         row = string.concat(row, vm.toString(handler.baseFeeChanges()), ",");
         row = string.concat(row, vm.toString(handler.emergencyToggles()), ",");
         row = string.concat(row, vm.toString(handler.claimWithdrawals()), ",");
+        vm.createDir(".forge-snapshots", true); // fresh clones do not have it
         vm.writeLine(".forge-snapshots/invariant-coverage.csv", row);
     }
 }

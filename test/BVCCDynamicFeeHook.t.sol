@@ -77,7 +77,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
     // ============ DEPLOYMENT TESTS ============
 
     function test_HookDeployed() public view {
-        assertEq(hook.getPoolBaseFee(key), 250);
+        assertEq(hook.getPoolBaseFee(key), 2500);
     }
 
     function test_AdminRolesAssigned() public view {
@@ -92,8 +92,9 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
     function test_SetDefaultBaseFee() public {
         vm.prank(admin);
         hook.scheduleDefaultBaseFee(500);
-        assertEq(hook.getPoolBaseFee(key), 250, "not before 6 h");
+        assertEq(hook.getPoolBaseFee(key), 2500, "not before 6 h");
         vm.warp(block.timestamp + 6 hours);
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
         assertEq(hook.getPoolBaseFee(key), 500);
     }
@@ -129,22 +130,14 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
 
     // ============ SECURITY LIMITS TESTS ============
 
-    function test_GetSecurityLimits() public view {
-        (
-            uint24 maxBaseFee,
-            uint24 maxFinalFee,
-            uint24 maxSwapperFee,
-            uint24 penaltyFee,
-            uint256 cooldownSeconds
-        ) = hook.getSecurityLimits();
-
-        assertEq(maxBaseFee, 20_000); // v5: base fee 0.01 %-2 %
-        assertEq(maxFinalFee, 68_181);
-        assertEq(maxSwapperFee, 75_000);
+    function test_SecurityLimits() public view {
+        assertEq(hook.MAX_BASE_FEE(), 20_000); // v5: base fee 0.01 %-2 %
+        assertEq(hook.MAX_FINAL_FEE(), 68_181);
+        assertEq(hook.MAX_SWAPPER_FEE(), 75_000);
         // At max F the swapper's total stays within 7.5 %.
-        assertLe(uint256(maxFinalFee) * 9 / 10 + uint256(maxFinalFee) / 5, maxSwapperFee);
-        assertEq(penaltyFee, 25_000);
-        assertEq(cooldownSeconds, 300);
+        assertLe(uint256(hook.MAX_FINAL_FEE()) * 9 / 10 + uint256(hook.MAX_FINAL_FEE()) / 5, hook.MAX_SWAPPER_FEE());
+        assertEq(hook.REPEAT_PENALTY_FEE(), 25_000);
+        assertEq(hook.COOLDOWN_SECONDS(), 300);
     }
 
     // ============ PAUSE CONTROL TESTS ============
@@ -164,8 +157,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         assertTrue(hook.emergencyMode(key.toId()));
         (,bool dynamicEnabled,,,,, ) = hook.getPoolStats(key);
         assertTrue(dynamicEnabled, "configuration untouched");
-        (,,,,, bool dynamicActive,) = hook.previewFee(key, address(this));
-        assertFalse(dynamicActive, "dynamic fee off during emergency");
+        assertFalse(_dynamicActive(key), "dynamic fee off during emergency");
     }
 
     // ============ SWAP TESTS ============
@@ -188,7 +180,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
     // ============ NETWORK CONFIG TESTS ============
 
     function test_GetCurrentNetworkConfig() public view {
-        BVCCDynamicFeeHook.NetworkConfig memory config = hook.getCurrentNetworkConfig();
+        BVCCDynamicFeeHook.NetworkConfig memory config = _net();
 
         // Default config for unknown chain
         assertTrue(config.normalGasThreshold > 0);
@@ -200,7 +192,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         vm.prank(admin);
         hook.setNetworkGasThresholds(2 gwei, 5 gwei, 10 gwei);
 
-        BVCCDynamicFeeHook.NetworkConfig memory config = hook.getCurrentNetworkConfig();
+        BVCCDynamicFeeHook.NetworkConfig memory config = _net();
 
         assertEq(config.normalGasThreshold, 2 gwei);
         assertEq(config.highGasThreshold, 5 gwei);
@@ -226,7 +218,7 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
             string memory gasLevel
         ) = hook.getPoolStats(key);
 
-        assertEq(baseFee, 250);
+        assertEq(baseFee, 2500);
         assertTrue(dynamicEnabled);
         assertEq(volume24h, 0);
         assertFalse(usingPreciseData);
@@ -235,25 +227,33 @@ contract BVCCDynamicFeeHookTest is Test, Deployers {
         assertTrue(bytes(gasLevel).length > 0);
     }
 
-    // ============ PREVIEW FEE TESTS ============
+    // ============ QUOTE TESTS ============
 
-    function test_PreviewFee() public view {
-        (
-            uint24 baseFee,
-            uint24 finalFee,
-            uint256 currentGas,
-            string memory gasLevel,
-            bool penaltyWouldApply,
-            bool dynamicActive,
-            string memory status
-        ) = hook.previewFee(key, user1);
+    function test_QuoteSwapFee() public view {
+        (uint24 finalFee, uint24 lpFeePpm, uint256 hookPpm, uint256 totalPpm, uint24 cooldown, uint24 reversal) =
+            hook.quoteSwapFee(key, user1, true);
+        assertTrue(finalFee > 0);
+        // Test clock starts near 0, so the 300 s cooldown window still covers a never-seen swapper.
+        assertEq(finalFee, 2500 + cooldown, "no snapshots yet: base x1 + cooldown");
+        assertEq(reversal, 0, "no move yet");
+        assertEq(totalPpm, uint256(lpFeePpm) + hookPpm, "total = LP + hook");
+        assertTrue(_dynamicActive(key));
+    }
 
-        assertEq(baseFee, 250);
-        assertTrue(finalFee >= baseFee);
-        assertTrue(currentGas >= 0);
-        assertTrue(bytes(gasLevel).length > 0);
-        // penaltyWouldApply puede ser true o false dependiendo del estado
-        assertTrue(dynamicActive);
-        assertEq(bytes(status).length, 0); // v5: kept for the ABI, always empty
+    /// @dev networkConfigs(chainid) as a struct.
+    function _net() internal view returns (BVCCDynamicFeeHook.NetworkConfig memory n) {
+        (bool ok, bytes memory d) =
+            address(hook).staticcall(abi.encodeWithSignature("networkConfigs(uint256)", block.chainid));
+        require(ok, "networkConfigs");
+        n = abi.decode(d, (BVCCDynamicFeeHook.NetworkConfig));
+    }
+
+    /// @dev Dynamic fee active at normal gas: enabled, not paused, no emergency (was previewFee's flag).
+    function _dynamicActive(PoolKey memory k) internal view returns (bool) {
+        (bool ok, bytes memory d) =
+            address(hook).staticcall(abi.encodeWithSignature("dynamicConfigs(bytes32)", PoolId.unwrap(k.toId())));
+        require(ok, "dynamicConfigs");
+        (bool enabled, bool paused) = abi.decode(d, (bool, bool));
+        return enabled && !paused && !hook.emergencyMode(k.toId());
     }
 }

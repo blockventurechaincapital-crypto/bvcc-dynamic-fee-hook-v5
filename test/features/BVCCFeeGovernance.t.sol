@@ -44,6 +44,9 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         );
         deployCodeTo("BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook", abi.encode(manager, admin), address(flags));
         hook = BVCCDynamicFeeHook(payable(address(flags)));
+        // The test chain is not in the built-in list: give it the generic gas tiers.
+        vm.prank(admin);
+        hook.setNetworkGasThresholds(5 gwei, 10 gwei, 20 gwei);
 
         // The creator's transaction creates the pool (tx.origin = creator).
         vm.prank(address(this), creator);
@@ -69,13 +72,16 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
     function _setBase(uint24 fee) internal {
         _schedule(admin, fee);
         _warp(6 hours);
+        vm.prank(admin);
         hook.executeBaseFee(pk);
         assertEq(hook.getPoolBaseFee(pk), fee);
     }
 
     function _f(uint256 gasPriceWei) internal returns (uint24 f) {
         vm.txGasPrice(gasPriceWei);
-        (, f,,,,,) = hook.previewFee(pk, address(0xFEE5)); // never swapped: no cooldown
+        uint24 rev;
+        (f,,,,, rev) = hook.quoteSwapFee(pk, address(0xFEE5), true); // never swapped: no cooldown
+        f -= rev; // F before the reversal surcharge (exact below the cap)
         vm.txGasPrice(1 gwei);
     }
 
@@ -89,7 +95,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
 
     function test_Gov_creatorIsOperator() public view {
         assertEq(hook.getPoolOperator(pid), creator);
-        assertEq(hook.getPoolBaseFee(pk), 250, "default base fee");
+        assertEq(hook.getPoolBaseFee(pk), 2500, "default base fee: 0.25 %");
     }
 
     function test_Gov_operatorChangeTakes12Hours() public {
@@ -101,13 +107,72 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
 
         _warp(12 hours - 1);
         vm.expectRevert(bytes("Delay not elapsed"));
+        vm.prank(admin);
         hook.executeBaseFee(pk);
-        assertEq(hook.getPoolBaseFee(pk), 250, "unchanged meanwhile");
+        assertEq(hook.getPoolBaseFee(pk), 2500, "unchanged meanwhile");
 
         _warp(1);
         vm.prank(stranger);
-        hook.executeBaseFee(pk); // anyone may execute
+        vm.expectRevert(bytes("Only admin or operator"));
+        hook.executeBaseFee(pk); // a third party cannot pick the moment
+        vm.prank(creator);
+        hook.executeBaseFee(pk); // the operator applies it
         assertEq(hook.getPoolBaseFee(pk), 3000);
+    }
+
+    /// After the delay, only the admin or the operator applies a change (any of the two).
+    function test_Gov_onlyAdminOrOperatorExecutes() public {
+        _schedule(creator, 3000);
+        _warp(12 hours);
+        vm.prank(stranger);
+        vm.expectRevert(bytes("Only admin or operator"));
+        hook.executeBaseFee(pk);
+        vm.prank(admin);
+        hook.executeBaseFee(pk); // the admin may apply the operator's change
+        assertEq(hook.getPoolBaseFee(pk), 3000);
+
+        vm.prank(admin);
+        hook.scheduleDefaultBaseFee(700);
+        _warp(6 hours);
+        vm.prank(stranger);
+        vm.expectRevert(bytes("Only admin"));
+        hook.executeDefaultBaseFee();
+        vm.prank(creator);
+        vm.expectRevert(bytes("Only admin"));
+        hook.executeDefaultBaseFee();
+    }
+
+    /// The admin reserves a pool for a project before it exists. Whoever creates
+    /// it (here a front-runner) does not become its operator.
+    function test_Gov_adminReservationSurvivesCreation() public {
+        address project = address(0x9A0);
+        address squatter = address(0xBAD);
+        PoolKey memory k2 = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, IHooks(address(hook)));
+        vm.prank(admin);
+        hook.setOperator(k2, project);
+
+        vm.prank(squatter, squatter);
+        manager.initialize(k2, SQRT_PRICE_1_1);
+        assertEq(hook.getPoolOperator(k2.toId()), project, "reservation kept");
+
+        vm.prank(squatter);
+        vm.expectRevert(bytes("Only admin or operator"));
+        hook.scheduleBaseFee(k2, 20_000);
+        vm.prank(project);
+        hook.scheduleBaseFee(k2, 1000);
+    }
+
+    /// Without a reservation (or after the admin drops it) the creator is the operator.
+    function test_Gov_droppedReservationLeavesCreator() public {
+        address creator2 = address(0xC2);
+        PoolKey memory k2 = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 10, IHooks(address(hook)));
+        vm.startPrank(admin);
+        hook.setOperator(k2, address(0x9A0));
+        hook.setOperator(k2, address(0));
+        vm.stopPrank();
+        vm.prank(creator2, creator2);
+        manager.initialize(k2, SQRT_PRICE_1_1);
+        assertEq(hook.getPoolOperator(k2.toId()), creator2);
     }
 
     function test_Gov_loweringAlsoWaits12Hours() public {
@@ -115,6 +180,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         _schedule(creator, 100);
         _warp(12 hours - 1);
         vm.expectRevert(bytes("Delay not elapsed"));
+        vm.prank(admin);
         hook.executeBaseFee(pk);
     }
 
@@ -159,6 +225,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         hook.scheduleBaseFee(pk, 3000);
 
         _warp(6 hours);
+        vm.prank(admin);
         hook.executeBaseFee(pk);
         assertEq(hook.getPoolBaseFee(pk), 500);
 
@@ -193,8 +260,9 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         _setBase(5000);
         _schedule(admin, 0);
         _warp(6 hours);
+        vm.prank(admin);
         hook.executeBaseFee(pk);
-        assertEq(hook.getPoolBaseFee(pk), 250);
+        assertEq(hook.getPoolBaseFee(pk), 2500);
     }
 
     function test_Gov_adminRoleCheckedLive() public {
@@ -210,6 +278,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
     function test_Gov_adminReplacesOperatorBaseFeeStays() public {
         _schedule(creator, 3000);
         _warp(12 hours);
+        vm.prank(admin);
         hook.executeBaseFee(pk);
         _schedule(creator, 4000); // pending when the operator is replaced
 
@@ -295,8 +364,10 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         hook.scheduleDefaultBaseFee(500);
         _warp(6 hours - 1);
         vm.expectRevert(bytes("Delay not elapsed"));
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
         _warp(1);
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
         assertEq(hook.getPoolBaseFee(pk), 500, "pools on the default follow it");
 
@@ -304,6 +375,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         vm.prank(admin);
         hook.scheduleDefaultBaseFee(700);
         _warp(6 hours);
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
         assertEq(hook.getPoolBaseFee(pk), 3000, "own base fee unaffected");
 
@@ -312,12 +384,14 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         vm.prank(admin);
         hook.cancelDefaultBaseFee();
         vm.expectRevert(bytes("Nothing pending"));
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
     }
 
     function test_Gov_baseFeeTakesEffectOnSwaps() public {
         _setBase(10_000);
-        (, uint24 f,,,,,) = hook.previewFee(pk, address(0xFEE5));
+        (uint24 f,,,,, uint24 rev) = hook.quoteSwapFee(pk, address(0xFEE5), true);
+        f -= rev;
         assertGe(f, 8000, "dynamic around the new base");
         assertLe(f, 30_000);
     }
@@ -388,18 +462,29 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         assertGt(normal, 0);
     }
 
+    /// A pool nobody configured charges 0.25 %: LPs keep 0.225 %, the hook adds 0.05 %.
+    function test_Gov_defaultBaseFeeCostOfASwap() public {
+        (uint24 f, uint24 lp, uint256 hookPpm, uint256 total,,) = hook.quoteSwapFee(pk, address(0xFEE5), true);
+        assertEq(f, 2500);
+        assertEq(lp, 2250);
+        assertEq(hookPpm, 500);
+        assertEq(total, 2750);
+    }
+
     // ------------------------------------------------------------------ expiry
 
     function test_Gov_scheduledChangeExpiresAfter7Days() public {
         _schedule(creator, 3000);
         _warp(12 hours + 7 days);
         uint256 snap = vm.snapshotState();
+        vm.prank(admin);
         hook.executeBaseFee(pk); // last second of the window
         vm.revertToState(snap);
         _warp(1);
         vm.expectRevert(bytes("Change expired"));
+        vm.prank(admin);
         hook.executeBaseFee(pk);
-        assertEq(hook.getPoolBaseFee(pk), 250);
+        assertEq(hook.getPoolBaseFee(pk), 2500);
         _schedule(creator, 3000); // can be scheduled again
     }
 
@@ -407,6 +492,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         _schedule(admin, 500);
         _warp(6 hours + 7 days + 1);
         vm.expectRevert(bytes("Change expired"));
+        vm.prank(admin);
         hook.executeBaseFee(pk);
         _schedule(creator, 3000);
         assertFalse(hook.getPendingBaseFee(pid).byAdmin);
@@ -417,6 +503,7 @@ contract BVCCFeeGovernanceTest is Test, Deployers {
         hook.scheduleDefaultBaseFee(500);
         _warp(6 hours + 7 days + 1);
         vm.expectRevert(bytes("Change expired"));
+        vm.prank(admin);
         hook.executeDefaultBaseFee();
     }
 

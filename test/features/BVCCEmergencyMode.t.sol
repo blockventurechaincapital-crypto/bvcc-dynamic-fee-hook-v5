@@ -48,6 +48,7 @@ contract BVCCEmergencyModeTest is Test, Deployers {
         deployCodeTo("BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook", abi.encode(manager, admin), address(flags));
         hook = BVCCDynamicFeeHook(payable(address(flags)));
         vm.startPrank(admin);
+        hook.setNetworkGasThresholds(5 gwei, 10 gwei, 20 gwei); // test chain is not in the built-in list
         hook.grantRole(hook.PAUSE_MANAGER_ROLE(), pauser);
         hook.grantRole(hook.FEE_MANAGER_ROLE(), feeManager);
         vm.stopPrank();
@@ -74,6 +75,15 @@ contract BVCCEmergencyModeTest is Test, Deployers {
     }
 
     /// @dev Raw ABI of the stored config; equal bytes = identical state.
+    /// @dev Dynamic fee active at normal gas: enabled, not paused, no emergency (was previewFee's flag).
+    function _dynamicActive(PoolKey memory k) internal view returns (bool) {
+        (bool ok, bytes memory d) =
+            address(hook).staticcall(abi.encodeWithSignature("dynamicConfigs(bytes32)", PoolId.unwrap(k.toId())));
+        require(ok, "dynamicConfigs");
+        (bool enabled, bool paused) = abi.decode(d, (bool, bool));
+        return enabled && !paused && !hook.emergencyMode(k.toId());
+    }
+
     function _configBytes() internal view returns (bytes memory data) {
         bool ok;
         (ok, data) = address(hook).staticcall(abi.encodeWithSignature("dynamicConfigs(bytes32)", pid));
@@ -94,13 +104,13 @@ contract BVCCEmergencyModeTest is Test, Deployers {
     function _swapChecked(bool zeroForOne, uint256 amountIn) internal returns (uint24 f, uint256 hookFee) {
         (uint24 qf, uint24 qlp, uint256 qhook,,,) = hook.quoteSwapFee(pk, user, zeroForOne);
         MockERC20 tout = MockERC20(Currency.unwrap(zeroForOne ? currency1 : currency0));
-        uint256 hookBefore = tout.balanceOf(address(hook));
+        uint256 hookBefore = hook.accruedInputClaimFees(address(tout)); // fee kept as claims
         uint256 outBefore = tout.balanceOf(user);
         vm.recordLogs();
         vm.prank(user, user);
         swap(pk, zeroForOne, -int256(amountIn), ZERO_BYTES);
         assertEq(_coreFee(vm.getRecordedLogs()), qlp, "LP fee = quote");
-        hookFee = tout.balanceOf(address(hook)) - hookBefore;
+        hookFee = hook.accruedInputClaimFees(address(tout)) - hookBefore;
         uint256 out = tout.balanceOf(user) - outBefore;
         assertEq(hookFee, (out + hookFee) * qhook / 1e6, "hook fee = quote");
         f = qf;
@@ -114,18 +124,18 @@ contract BVCCEmergencyModeTest is Test, Deployers {
 
     /// Ending emergency mode brings the pool back exactly as it was.
     function test_Emergency_deactivateRestoresDynamicFee() public {
-        (,,,,, bool activeBefore,) = hook.previewFee(pk, user);
+        bool activeBefore = _dynamicActive(pk);
         assertTrue(activeBefore);
         bytes memory before = _configBytes();
 
         vm.prank(pauser);
         hook.activateEmergencyMode(pk);
-        (,,,,, bool activeDuring,) = hook.previewFee(pk, user);
+        bool activeDuring = _dynamicActive(pk);
         assertFalse(activeDuring, "dynamic off during emergency");
 
         vm.prank(pauser);
         hook.deactivateEmergencyMode(pk);
-        (,,,,, bool activeAfter,) = hook.previewFee(pk, user);
+        bool activeAfter = _dynamicActive(pk);
         assertTrue(activeAfter, "dynamic back on");
         assertEq(keccak256(_configBytes()), keccak256(before), "config identical");
     }
@@ -191,7 +201,7 @@ contract BVCCEmergencyModeTest is Test, Deployers {
         hook.deactivateEmergencyMode(pk);
         vm.stopPrank();
         assertEq(keccak256(_configBytes()), keccak256(before), "config identical");
-        (,,,,, bool active,) = hook.previewFee(pk, user);
+        bool active = _dynamicActive(pk);
         assertFalse(active, "dynamic stays disabled as before");
     }
 
@@ -273,7 +283,7 @@ contract BVCCEmergencyModeTest is Test, Deployers {
             initPool(currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 120, SQRT_PRICE_1_1);
         vm.prank(pauser);
         hook.activateEmergencyMode(pk);
-        (,,,,, bool other,) = hook.previewFee(k2, user);
+        bool other = _dynamicActive(k2);
         assertTrue(other);
     }
 

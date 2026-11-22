@@ -133,6 +133,8 @@ contract BVCCLaunchFeeTest is Test, Deployers {
         _addLiquidity(1000 ether, 0);
         uint256 hookBal0 = currency0.balanceOf(address(hook));
         uint256 hookBal1 = currency1.balanceOf(address(hook));
+        uint256 hookClaim0 = hook.accruedInputClaimFees(Currency.unwrap(currency0));
+        uint256 hookClaim1 = hook.accruedInputClaimFees(Currency.unwrap(currency1));
 
         uint256 snap = vm.snapshotState();
         vm.warp(t0 + DURATION);
@@ -143,6 +145,8 @@ contract BVCCLaunchFeeTest is Test, Deployers {
         assertLt(uint256(int256(sniperOut.amount1())), uint256(int256(normalOut.amount1())) * 21 / 100, "~80 % lost");
         assertEq(currency0.balanceOf(address(hook)), hookBal0, "no hook fee");
         assertEq(currency1.balanceOf(address(hook)), hookBal1, "no hook fee");
+        assertEq(hook.accruedInputClaimFees(Currency.unwrap(currency0)), hookClaim0, "no hook fee claim");
+        assertEq(hook.accruedInputClaimFees(Currency.unwrap(currency1)), hookClaim1, "no hook fee claim");
 
         // The LP gets it: removing after the windows returns far more token0 than it put in.
         vm.warp(t0 + 1 hours);
@@ -178,6 +182,7 @@ contract BVCCLaunchFeeTest is Test, Deployers {
         hook.scheduleBaseFee(pk, 20_000); // highest base fee, before the first liquidity
         t0 += 6 hours;
         vm.warp(t0);
+        vm.prank(admin);
         hook.executeBaseFee(pk);
         _addLiquidity(1000 ether, 0);
         uint256 normalTotal = _normalTotal();

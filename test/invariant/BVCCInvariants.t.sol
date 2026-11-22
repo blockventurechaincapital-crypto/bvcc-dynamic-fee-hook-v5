@@ -241,6 +241,9 @@ contract BVCCInvariantsTest is Test, Deployers {
         );
         deployCodeTo("BVCCDynamicFeeHook.sol:BVCCDynamicFeeHook", abi.encode(manager, admin), address(flags));
         hook = BVCCDynamicFeeHook(payable(address(flags)));
+        // The test chain is not in the built-in list: give it the generic gas tiers.
+        vm.prank(admin);
+        hook.setNetworkGasThresholds(5 gwei, 10 gwei, 20 gwei);
         (pk,) = initPool(currency0, currency1, IHooks(address(hook)), LPFeeLibrary.DYNAMIC_FEE_FLAG, 60, SQRT_PRICE_1_1);
         // Long-term LP that never leaves, so the pool always has liquidity. Its first add
         // starts the launch fee, which the first 5 minutes of each run exercise.

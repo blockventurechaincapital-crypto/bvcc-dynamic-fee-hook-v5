@@ -4,236 +4,227 @@
 [![Solidity](https://img.shields.io/badge/Solidity-0.8.26-blue.svg)](https://soliditylang.org/)
 [![Uniswap v4](https://img.shields.io/badge/Uniswap-v4-ff007a.svg)](https://uniswap.org/)
 
-Uniswap v4 hook that protects liquidity providers. It adjusts the LP fee to market volatility and
-volume, charges a surcharge on swaps that reverse a recent price move, and keeps every fee under
-fixed caps.
+Uniswap v4 hook that protects liquidity providers. The LP fee follows the market: cheap when the
+pool is calm, higher when the price moves, volume spikes or gas rises. Swaps that undo a recent
+price move pay a surcharge, new pools start with an anti-sniper launch fee, and liquidity added
+just to catch one swap pays it back when it leaves early.
 
-> **Status: in development.** v5 is not deployed and not audited. The production version is
-> [v4.3](https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook).
+## ✨ What the hook does
 
-## What v5 changes
+### 📊 Dynamic LP fee
 
-| Area | v5 |
-|------|----|
-| Fee model | One fee **F** per swap: LPs keep 90 % of F and the hook fee is 20 % of F (min 0.025 %), on top. |
-| Swapper cap | The swapper never pays more than **7.5 %** in total (LP fee + hook fee). |
-| Fee quote | `quoteSwapFee` returns the full cost of a swap before sending it. |
-| Reversal surcharge | Swaps that move the price back toward where it was a few blocks ago pay a surcharge. |
-| Volatility and volume | Work in every pool from the first swap, whatever the token decimals. |
-| Emergency mode | Turns off the variable parts of the fee and restores the pool exactly as it was. |
-| Pool type | Only pools created with a dynamic LP fee are accepted. |
-| Base fee | Set per pool by its creator (0.01 – 2 %) with a 12-hour delay; the admin can override with a 6-hour delay. |
-| High gas | One rule at every gas level: more gas never charges less, and F never exceeds base fee + 2 %. |
-| Liquidity ranges | Minimum range width (400 ticks by default) and a 30-minute anti-JIT window. |
-| Launch fee | The first 5 minutes after the first liquidity start at 80 % and fall to the normal fee, all for LPs. |
-
-## How the fee works
-
-### Final fee F
+Every pool has a **base fee** (default **0.25 %**). At normal gas the LP fee is:
 
 ```
-X = base fee × volatility multiplier × volume multiplier   (normal gas)
-X = base fee × gas multiplier                              (high gas)
-F = min(X, base fee + 2 %) + surcharges
-LP fee   = 0.9 × F
-hook fee = max(F / 5, 0.025 %)
-swapper pays LP fee + hook fee ≤ 7.5 %
+F = base fee × volatility multiplier × volume multiplier     (capped at base fee + 2 %)
 ```
 
-`MAX_FINAL_FEE = 68,181` ppm is the largest F that keeps the total under 7.5 %. The launch fee
-(see below) is the only exception to this cap.
+**Volatility** compares the current price with the pool's price snapshots (one every 15 minutes,
+last 4 kept). A snapshot counts in full for 1 hour and fades to zero at 2 hours, so a pool that
+has been quiet is priced as calm. The largest move against any snapshot is used.
 
-### Base fee
+| Price move (sqrt price) | Multiplier |
+|---|---|
+| below 0.3 % | ×0.8 |
+| 0.3 % – 1 % | ×1 |
+| 1 % – 2 % | ×2 |
+| 2 % or more | ×4 |
 
-Each pool has an **operator**: the account that created it (`tx.origin` when the pool is
-initialized). The operator schedules the pool's base fee between 0.01 % and 2 %; the change
-applies 12 hours later, both up and down. Pools without their own base fee use the default
-(0.025 %).
+**Volume** compares the last 60 minutes with the average hour of the last 24 hours.
 
-- The admin can schedule any pool's base fee, or the default, with a 6-hour delay. An admin
-  change replaces a pending operator change, and scheduling 0 returns the pool to the default.
-- The admin can assign, replace or remove the operator. The base fee stays as it is.
-- The operator hands over the role in two steps: `transferOperator`, then `acceptOperator`.
-- Anyone can execute a scheduled change once its delay has passed. After 7 more days it expires
-  and has to be scheduled again.
+| Last 60 min vs. average hour | Multiplier |
+|---|---|
+| below 50 % | ×0.8 |
+| 50 % – 80 % | ×0.9 |
+| 80 % – 150 % | ×1 |
+| 150 % – 300 % | ×1.2 |
+| 300 % or more | ×1.4 |
 
-### Gas
+Lower multipliers apply at once, so a quiet pool is cheap right away. Higher volume multipliers
+gain strength one sixth per closed hour, so a new pool cannot jump straight to ×1.4.
 
-At high gas the fee is the base fee times the gas multiplier (×5.6, ×6.5 or ×7.5 by level),
-never more than base fee + 2 %. The same rule applies at every gas level, so paying more gas
-never lowers the fee. On a chain without gas settings the hook uses the normal-gas fee.
+Each snapshot uses the time-weighted average price since the previous one, limited to a band
+around it that widens with time (25 % per 15 minutes). A price pushed away for a few seconds
+barely moves the snapshot; a real move is followed in full.
 
-### Volatility
+### ⛽ Gas levels
 
-The hook stores up to four price snapshots, at least 15 minutes apart. Each swap compares the
-current price with the newest and the oldest snapshot.
+When gas is high, the hook skips the dynamic calculation and uses `base fee × gas multiplier`,
+still capped at base fee + 2 %.
 
-| Price move (approx.) | Multiplier |
-|----------------------|------------|
-| < 0.6 % | ×0.8 |
-| 0.6 – 2 % | ×1 |
-| 2 – 4 % | ×2 |
-| > 4 % | ×4 |
+| Gas level | Multiplier |
+|---|---|
+| Normal | dynamic fee (above) |
+| High | ×5.6 |
+| Very high | ×6.5 |
+| Extreme | ×7.5 |
 
-### Volume
+Built-in gas thresholds (normal / high / very high):
 
-Every swap is counted, always in token0 units, so both directions use the same unit. The current
-hour is compared with the average of the recorded hours. The multiplier (×0.8 to ×1.4) starts after
-6 hours of history.
+| Network | Chain ID | Thresholds (gwei) |
+|---|---|---|
+| Ethereum | 1 | 7 / 12 / 20 |
+| Optimism | 10 | 0.3 / 1 / 3 |
+| BSC | 56 | 1.5 / 3 / 8 |
+| Polygon | 137 | 50 / 100 / 200 |
+| Unichain | 130 | 0.5 / 1 / 3 |
+| Base | 8453 | 0.8 / 2 / 5 |
+| Arbitrum | 42161 | 0.5 / 1 / 3 |
+| Linea | 59144 | 1 / 2 / 6 |
+| Robinhood Chain | 4663 | 0.5 / 1 / 3 |
 
-### Reversal surcharge
+On any other network the gas levels stay off (always normal gas) until the admin sets thresholds.
 
-The hook remembers the pool price at the start of each of the last 5 blocks. A swap that moves the
-price back toward one of those prices pays:
+### 🤖 Anti-bot surcharges
 
-| Distance the price had moved away | Surcharge |
-|-----------------------------------|-----------|
-| 300 – 10,000 ticks | +1 % |
-| > 10,000 ticks | +2.5 % |
+Surcharges are added to F, so they are split between LPs and the hook like the rest of the fee.
 
-The surcharge is based on the farthest point reached, so splitting the reversal into smaller swaps
-does not avoid it. The 300-tick threshold can be set per pool between 100 and 1,000 ticks by the
-admin, with a 6-hour delay.
+- **Cooldown:** a second swap by the same account within **5 minutes** pays **+2.5 %**. Through
+  the Uniswap Universal Router the account is the router's caller; otherwise it is `tx.origin`.
+- **Reversal:** a swap that moves the price back toward where it was in the last ~60 seconds pays
+  **+1 %** when the price had moved **300 – 10,000 ticks** and **+2.5 %** above 10,000 ticks. It
+  applies to anyone, whatever address closes the move. The 300-tick threshold can be set per pool
+  between 100 and 1,000 (6-hour delay).
+- Both surcharges can add up. The **total a swapper pays never exceeds 7.5 %** (LP fee + hook fee).
 
-### Anti-bot cooldown
+### 💰 Hook fee
 
-A second swap from the same `tx.origin` within 5 minutes pays +2.5 %.
+- Hook fee = **max(20 % of F, 0.025 %)**. Both numbers are constants in the contract.
+- LPs contribute 10 % of F (they keep 0.9 × F); the swapper pays the rest on top.
+- Exact-input swaps pay the hook fee in the output token; exact-output swaps pay it in the input
+  token.
 
-### Exact-output swaps
+### 🚀 Launch fee (anti-sniper)
 
-The hook fee is charged in the input token, on the real input amount. It is held as PoolManager
-ERC-6909 claims until withdrawn.
+When a pool receives its first liquidity, the LP fee starts at **80 %** and falls linearly to the
+normal fee over **5 minutes**. It all goes to LPs, with no hook fee. Snipers buying without
+slippage limits pay it; normal users with slippage protection simply see their swap revert.
+Create the pool and add the first liquidity in the same transaction.
 
-### Launch fee
+### 🛡️ Liquidity rules (anti-JIT)
 
-When a pool receives its first liquidity, the LP fee starts at 80 % and falls linearly to the
-normal fee over 5 minutes. All of it goes to LPs: there is no hook fee during the launch. It
-starts automatically, so sniper bots that buy in the first blocks pay it. Emergency mode turns
-it off.
+- **Minimum range width:** positions must span at least **400 ticks** (~4 % of price), rounded up
+  to the tick spacing. Full-range positions are always allowed.
+- **Early-exit penalty:** liquidity removed within **30 minutes** of its last add gives back the
+  fees it earned in that window, proportional to the time left. The penalty is donated to the
+  LPs in range. After 30 minutes everything is free.
 
-## Liquidity rules
+### 🚨 Emergency mode
 
-### Minimum range width
+Per pool. While active, swaps keep working at base fee + hook fee, without dynamic fees,
+anti-bot or gas surcharges. When it is turned off, the pool returns exactly to its previous
+state. The base fee and the hook fee cannot be paused.
 
-Positions must span at least 400 ticks (about 4 % of price), rounded up to the tick spacing. The
-admin can set it between 100 and 2,000 ticks. Removing liquidity is never blocked by this rule.
+## 🧑‍💼 Governance
 
-### Anti-JIT window
+| Who | What |
+|---|---|
+| **Pool operator** (the address that created the pool) | Changes its pool's base fee between 0.01 % and 2 %, with a **12-hour** delay. Can hand the role over in two steps. |
+| **Admin** | Base fee per pool or default (0.01 % – 2 %, **6-hour** delay), assigns or removes operators, cancels pending changes, minimum range width, reversal threshold, gas thresholds and multipliers, emergency mode and pauses, trusted routers. |
 
-Each position has a 30-minute window that restarts every time liquidity is added to it.
+- Pending changes can be executed by anyone once the delay has passed, and expire after 7 days.
+- An admin change replaces and blocks a pending operator change.
+- Roles: `DEFAULT_ADMIN_ROLE`, `FEE_MANAGER_ROLE`, `PAUSE_MANAGER_ROLE`, `HOOK_FEE_MANAGER_ROLE`.
 
-- Fees collected inside the window are recorded as a debt of the position.
-- Removing liquidity inside the window pays back `(fees + debt) × time left / 30 min` from the
-  principal. That amount is donated to the LPs in range.
-- After the window the debt is dropped and the position keeps all its fees.
-
-A bot that adds liquidity right before a large swap and removes it right after gets nothing.
-
-## Emergency mode
-
-`activateEmergencyMode(key)` keeps the pool working with the base fee and the hook fee only:
-no volatility, volume, gas, anti-bot or launch fees. The anti-JIT window stays active. `deactivateEmergencyMode(key)` returns the pool to
-exactly the configuration it had before. The base fee and the hook fee cannot be paused.
-
-## Roadmap
-
-- [x] Fee model with LP share and swapper cap
-- [x] Full fee quote (`quoteSwapFee`)
-- [x] Reversal surcharge
-- [x] Emergency mode with exact restore
-- [x] Volume and volatility in every pool
-- [x] Base fee set by the pool creator (0.01 – 2 %, 12-hour delay)
-- [x] Admin base-fee changes with a delay
-- [x] Single high-gas rule (base fee + 2 %)
-- [x] Minimum liquidity range width and anti-JIT window
-- [x] Launch fee against sniper bots
-- [ ] External audit
-
-## Build and test
-
-```bash
-git clone https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook-v5.git
-cd bvcc-dynamic-fee-hook-v5
-forge install
-forge build
-forge test
-```
-
-The contract compiles with solc 0.8.26 and `via_ir` (set in `foundry.toml`). The hook calls two
-deployed libraries, `BVCCLiquidityGuard` and `BVCCFeeGovernance`, through `DELEGATECALL` to stay
-under the contract size limit.
-
-| Tests | Path |
-|-------|------|
-| Hook basics | `test/BVCCDynamicFeeHook.t.sol` |
-| One suite per feature | `test/features/` |
-| Invariants (fee caps, quotes, solvency, anti-JIT, governance) | `test/invariant/` |
-
-`FOUNDRY_PROFILE=ci forge test` runs the fuzz and invariant tests with more runs.
-
-## Key functions
+## 🔍 Fee preview
 
 ```solidity
-// Full cost of a swap: F, LP fee, hook fee, total and surcharges.
-function quoteSwapFee(PoolKey key, address user, bool zeroForOne) external view returns (
-    uint24 finalFee,
-    uint24 lpFeePpm,
-    uint256 hookPpm,
-    uint256 totalPpm,
-    uint24 cooldownPenalty,
-    uint24 reversalPenalty
-);
+// What a swap would pay right now, for `user` in direction `zeroForOne`.
+function quoteSwapFee(PoolKey calldata key, address user, bool zeroForOne)
+    external view returns (
+        uint24 finalFee,        // F, including surcharges
+        uint24 lpFeePpm,        // what LPs keep (0.9 × F)
+        uint256 hookPpm,        // hook fee
+        uint256 totalPpm,       // total paid by the swapper
+        uint24 cooldownPenalty, // cooldown surcharge included in F
+        uint24 reversalPenalty  // reversal surcharge included in F
+    );
 
-// Emergency mode
-function activateEmergencyMode(PoolKey key) external;
-function deactivateEmergencyMode(PoolKey key) external;
-
-// Reversal threshold (applies after 6 hours)
-function scheduleReversalThreshold(PoolKey key, uint16 ticks) external;
-
-// Base fee (operator: 12 h delay, admin: 6 h delay; anyone executes)
-function scheduleBaseFee(PoolKey key, uint24 fee) external;
-function executeBaseFee(PoolKey key) external;
-function cancelBaseFee(PoolKey key) external;
-function getPoolBaseFee(PoolKey key) external view returns (uint24);
-function getPoolOperator(PoolId poolId) external view returns (address);
-
-// Operator hand-over
-function transferOperator(PoolKey key, address newOperator) external;
-function acceptOperator(PoolKey key) external;
+function getPoolStats(PoolKey calldata key) external view returns (...);
 ```
 
-## Access control
+Fees are in ppm (1,000,000 = 100 %).
 
-| Role | Permissions |
-|------|-------------|
-| `DEFAULT_ADMIN_ROLE` | Grant and revoke roles, network gas settings |
-| `FEE_MANAGER_ROLE` | Default and pool base fees, pool operators, gas multipliers, reversal threshold, minimum range width |
-| `HOOK_FEE_MANAGER_ROLE` | Withdraw hook fees |
-| `PAUSE_MANAGER_ROLE` | Pause features, emergency mode |
-| Pool operator | Its pool's base fee (0.01 – 2 %, 12-hour delay) |
+## 🏗️ Architecture
 
-## Notes for users
+| Contract | Role |
+|---|---|
+| `src/BVCCDynamicFeeHook.sol` | The hook: fee rule, snapshots, volume, surcharges, hook fee. |
+| `src/BVCCFeeGovernance.sol` | Library: base fee, operator and delays. |
+| `src/BVCCLiquidityGuard.sol` | Library: range width, early-exit penalty, launch fee. |
 
-- **Liquidity providers**: wait 30 minutes after your last add before removing, or part of your
-  fees is paid back to the other LPs. Adding again restarts the window.
-- **Pool creators**: create the pool and add the first liquidity in the same transaction. The
-  launch fee starts with the first liquidity, whoever adds it.
-- **Pools created through a relayer or another contract**: the operator is the account that sent
-  the transaction (`tx.origin`). If that is not the project, ask the admin to reassign it.
-- **Swappers**: during the first 5 minutes of a pool the fee can be far above 7.5 %. Use
-  `quoteSwapFee` and a slippage limit.
-- Scheduled base fee changes do not apply on their own: someone has to call `executeBaseFee`.
+The libraries are deployed separately and reached by `delegatecall`, with ERC-7201 storage.
 
-## License
+Hook permissions:
 
-MIT License. See [LICENSE](LICENSE).
+```solidity
+Hooks.Permissions({
+    beforeInitialize: false,
+    afterInitialize: true,                  // pool config, operator; dynamic LP fee required
+    beforeAddLiquidity: true,               // minimum range width
+    afterAddLiquidity: true,                // anti-JIT window, launch start
+    beforeRemoveLiquidity: false,
+    afterRemoveLiquidity: true,             // early-exit penalty
+    beforeSwap: true,                       // LP fee and surcharges
+    afterSwap: true,                        // hook fee, volume, reversal tracking
+    beforeDonate: false,
+    afterDonate: false,
+    beforeSwapReturnDelta: false,
+    afterSwapReturnDelta: true,             // hook fee
+    afterAddLiquidityReturnDelta: true,     // anti-JIT accounting
+    afterRemoveLiquidityReturnDelta: true   // early-exit penalty
+})
+```
 
-## Contributors
+## 🔧 Installation
 
-- **Rami8612**: lead developer
+Requires [Foundry](https://book.getfoundry.sh/).
 
-## Contact
+```bash
+git clone --recursive https://github.com/blockventurechaincapital-crypto/bvcc-dynamic-fee-hook-v5.git
+cd bvcc-dynamic-fee-hook-v5
+
+# If you cloned without --recursive
+git submodule update --init --recursive
+
+forge build
+```
+
+The compiler setup is fixed in `foundry.toml` (solc 0.8.26, via-IR, optimizer 200 runs). The hook
+only fits the 24,576-byte contract size limit with this setup.
+
+## 🧪 Tests
+
+```bash
+# All tests
+forge test
+
+# One test contract
+forge test --match-contract <ContractName> -vvv
+
+# Contract sizes
+forge build --sizes
+```
+
+The suite covers:
+
+- Fee rule, gas levels, volatility snapshots, volume windows and their caps.
+- Cooldown and reversal surcharges, including multi-hop routes and the Universal Router.
+- Hook fee amount and currency in every swap mode, with 6- and 18-decimal tokens and native ETH.
+- Launch fee, minimum range width and early-exit penalty, including PositionManager flows.
+- Governance delays, operator handover, emergency mode and pauses.
+- Fuzz tests and invariant tests (random swaps, adds, removes, admin actions) checking fee caps,
+  token conservation and hook solvency.
+
+## 📄 License
+
+MIT License - see [LICENSE](LICENSE) for details.
+
+## 🤝 Contributors
+
+- **Rami8612** — Lead developer
+
+## 📞 Contact
 
 - **Email**: Contact@blockventurechaincapital.com
 - **Website**: [blockventurechaincapital.com](https://blockventurechaincapital.com/BVCC-hook.html)
@@ -241,4 +232,4 @@ MIT License. See [LICENSE](LICENSE).
 
 ---
 
-**Built by [BlockVenture Chain Capital](https://blockventurechaincapital.com)**
+**Built by [BlockVenture Chain Capital](https://blockventurechaincapital.com)** | Part of the BVCC research stack
