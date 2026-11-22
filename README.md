@@ -122,7 +122,7 @@ state. The base fee and the hook fee cannot be paused.
 | **Pool operator** (the address that created the pool) | Changes its pool's base fee between 0.01 % and 2 %, with a **12-hour** delay. Can hand the role over in two steps. |
 | **Admin** | Base fee per pool or default (0.01 % – 2 %, **6-hour** delay), assigns or removes operators, cancels pending changes, minimum range width, reversal threshold, gas thresholds and multipliers, emergency mode and pauses, trusted routers. |
 
-- Pending changes can be executed by anyone once the delay has passed, and expire after 7 days.
+- Once the delay has passed, a pending change is applied by the admin or the pool operator (the default base fee only by the admin). It expires if not applied within 7 days.
 - An admin change replaces and blocks a pending operator change.
 - Roles: `DEFAULT_ADMIN_ROLE`, `FEE_MANAGER_ROLE`, `PAUSE_MANAGER_ROLE`, `HOOK_FEE_MANAGER_ROLE`.
 
