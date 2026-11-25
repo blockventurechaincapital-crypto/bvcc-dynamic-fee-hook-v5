@@ -32,6 +32,11 @@ contract CreatePoolAndAddLiquidityScript is BaseScript, LiquidityHelpers {
     /////////////////////////////////////
 
     function run() external {
+        // Optional overrides: TICK_SPACING (a different spacing is a new pool), AMOUNT0, AMOUNT1 (wei).
+        tickSpacing = int24(int256(vm.envOr("TICK_SPACING", uint256(60))));
+        token0Amount = vm.envOr("AMOUNT0", token0Amount);
+        token1Amount = vm.envOr("AMOUNT1", token1Amount);
+
         PoolKey memory poolKey = PoolKey({
             currency0: currency0,
             currency1: currency1,

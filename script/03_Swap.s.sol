@@ -12,11 +12,12 @@ contract SwapScript is BaseScript {
             currency0: currency0,
             currency1: currency1,
             fee: LPFeeLibrary.DYNAMIC_FEE_FLAG,
-            tickSpacing: 60,
+            tickSpacing: int24(int256(vm.envOr("TICK_SPACING", uint256(60)))),
             hooks: hookContract // This must match the pool
         });
         bytes memory hookData = new bytes(0);
-        uint256 amountIn = vm.envOr("AMOUNT_IN", uint256(1e18)); // token0 sold, in wei (default 1 token)
+        uint256 amountIn = vm.envOr("AMOUNT_IN", uint256(1e18)); // in wei (default 1 token)
+        bool zeroForOne = vm.envOr("ZERO_FOR_ONE", true); // true: sell token0, false: sell token1
 
         vm.startBroadcast();
 
@@ -28,7 +29,7 @@ contract SwapScript is BaseScript {
         swapRouter.swapExactTokensForTokens({
             amountIn: amountIn,
             amountOutMin: 0, // Very bad, but we want to allow for unlimited price impact
-            zeroForOne: true,
+            zeroForOne: zeroForOne,
             poolKey: poolKey,
             hookData: hookData,
             receiver: deployerAddress(),

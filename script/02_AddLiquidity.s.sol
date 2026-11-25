@@ -34,6 +34,13 @@ contract AddLiquidityScript is BaseScript, LiquidityHelpers {
     int24 tickUpper;
 
     function run() external {
+        // Optional overrides: TICK_SPACING, AMOUNT0, AMOUNT1 (wei), RANGE_SPACINGS (half-width of
+        // the range in tick spacings, default 1000). The hook rejects ranges narrower than 400 ticks.
+        tickSpacing = int24(int256(vm.envOr("TICK_SPACING", uint256(60))));
+        token0Amount = vm.envOr("AMOUNT0", token0Amount);
+        token1Amount = vm.envOr("AMOUNT1", token1Amount);
+        int24 halfWidth = int24(int256(vm.envOr("RANGE_SPACINGS", uint256(1000))));
+
         PoolKey memory poolKey = PoolKey({
             currency0: currency0,
             currency1: currency1,
@@ -47,8 +54,8 @@ contract AddLiquidityScript is BaseScript, LiquidityHelpers {
 
         int24 currentTick = TickMath.getTickAtSqrtPrice(sqrtPriceX96);
 
-        tickLower = truncateTickSpacing((currentTick - 1000 * tickSpacing), tickSpacing);
-        tickUpper = truncateTickSpacing((currentTick + 1000 * tickSpacing), tickSpacing);
+        tickLower = truncateTickSpacing((currentTick - halfWidth * tickSpacing), tickSpacing);
+        tickUpper = truncateTickSpacing((currentTick + halfWidth * tickSpacing), tickSpacing);
 
         // Converts token amounts to liquidity units
         uint128 liquidity = LiquidityAmounts.getLiquidityForAmounts(
