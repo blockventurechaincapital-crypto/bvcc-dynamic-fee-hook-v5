@@ -17,24 +17,28 @@ import {Deployers} from "test/utils/Deployers.sol";
 
 /// @notice Shared configuration between scripts
 contract BaseScript is Script, Deployers {
-    address immutable deployerAddress;
 
     /////////////////////////////////////
-    // --- Configure These ---
+    // --- Configured with environment variables ---
+    // TOKEN0, TOKEN1: pool tokens (address(0) for the native token)
+    // HOOK_ADDRESS:   the deployed BVCC hook
+    // POOL_MANAGER, POSITION_MANAGER, SWAP_ROUTER: optional overrides of the Uniswap v4
+    //                 contracts (for example the local ones from script/testing/00_DeployV4)
     /////////////////////////////////////
-    IERC20 internal constant token0 = IERC20(0x0165878A594ca255338adfa4d48449f69242Eb8F);
-    IERC20 internal constant token1 = IERC20(0xa513E6E4b8f2a923D98304ec87F64353C4D5C853);
-    IHooks constant hookContract = IHooks(address(0));
-    /////////////////////////////////////
+    IERC20 internal token0;
+    IERC20 internal token1;
+    IHooks internal hookContract;
 
     Currency immutable currency0;
     Currency immutable currency1;
 
     constructor() {
+        token0 = IERC20(vm.envOr("TOKEN0", address(0)));
+        token1 = IERC20(vm.envOr("TOKEN1", address(0)));
+        hookContract = IHooks(vm.envOr("HOOK_ADDRESS", address(0)));
+
         // Make sure artifacts are available, either deploy or configure.
         deployArtifacts();
-
-        deployerAddress = getDeployer();
 
         (currency0, currency1) = getCurrencies();
 
@@ -57,8 +61,30 @@ contract BaseScript is Script, Deployers {
         }
     }
 
-    function getCurrencies() internal pure returns (Currency, Currency) {
-        require(address(token0) != address(token1));
+    function deployPoolManager() internal override {
+        address a = vm.envOr("POOL_MANAGER", address(0));
+        if (a != address(0)) poolManager = IPoolManager(a);
+        else super.deployPoolManager();
+    }
+
+    function deployPositionManager() internal override {
+        address a = vm.envOr("POSITION_MANAGER", address(0));
+        if (a != address(0)) positionManager = IPositionManager(a);
+        else super.deployPositionManager();
+    }
+
+    function deployRouter() internal override {
+        address a = vm.envOr("SWAP_ROUTER", address(0));
+        if (a != address(0)) swapRouter = IUniswapV4Router04(payable(a));
+        else super.deployRouter();
+    }
+
+    /// @dev Both tokens unset (hook deployment only): no pool currencies.
+    function getCurrencies() internal view returns (Currency, Currency) {
+        if (address(token0) == address(0) && address(token1) == address(0)) {
+            return (Currency.wrap(address(0)), Currency.wrap(address(0)));
+        }
+        require(address(token0) != address(token1), "TOKEN0 == TOKEN1");
 
         if (token0 < token1) {
             return (Currency.wrap(address(token0)), Currency.wrap(address(token1)));
@@ -67,7 +93,10 @@ contract BaseScript is Script, Deployers {
         }
     }
 
-    function getDeployer() internal returns (address) {
+    /// @dev The account that signs the transactions: the first wallet given to forge
+    ///      (--private-key, --account, ...) or else --sender. Read inside run(), where msg.sender
+    ///      is the script sender (in the constructor it is forge's default sender).
+    function deployerAddress() internal returns (address) {
         address[] memory wallets = vm.getWallets();
 
         if (wallets.length > 0) {

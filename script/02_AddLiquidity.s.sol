@@ -6,6 +6,7 @@ import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {CurrencyLibrary, Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {LiquidityAmounts} from "@uniswap/v4-core/test/utils/LiquidityAmounts.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 
 import {BaseScript} from "./base/BaseScript.sol";
@@ -19,7 +20,8 @@ contract AddLiquidityScript is BaseScript, LiquidityHelpers {
     // --- Configure These ---
     /////////////////////////////////////
 
-    uint24 lpFee = 3000; // 0.30%
+    // The BVCC hook only accepts dynamic-fee pools; the hook sets the fee on every swap.
+    uint24 lpFee = LPFeeLibrary.DYNAMIC_FEE_FLAG;
     int24 tickSpacing = 60;
 
     // --- liquidity position configuration --- //
@@ -62,7 +64,7 @@ contract AddLiquidityScript is BaseScript, LiquidityHelpers {
         uint256 amount1Max = token1Amount + 1 wei;
 
         (bytes memory actions, bytes[] memory mintParams) = _mintLiquidityParams(
-            poolKey, tickLower, tickUpper, liquidity, amount0Max, amount1Max, deployerAddress, hookData
+            poolKey, tickLower, tickUpper, liquidity, amount0Max, amount1Max, deployerAddress(), hookData
         );
 
         // multicall parameters
@@ -70,7 +72,7 @@ contract AddLiquidityScript is BaseScript, LiquidityHelpers {
 
         // Mint Liquidity
         params[0] = abi.encodeWithSelector(
-            positionManager.modifyLiquidities.selector, abi.encode(actions, mintParams), block.timestamp + 60
+            positionManager.modifyLiquidities.selector, abi.encode(actions, mintParams), block.timestamp + 3600
         );
 
         // If the pool is an ETH pair, native tokens are to be transferred
