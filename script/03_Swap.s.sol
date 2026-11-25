@@ -16,6 +16,7 @@ contract SwapScript is BaseScript {
             hooks: hookContract // This must match the pool
         });
         bytes memory hookData = new bytes(0);
+        uint256 amountIn = vm.envOr("AMOUNT_IN", uint256(1e18)); // token0 sold, in wei (default 1 token)
 
         vm.startBroadcast();
 
@@ -25,7 +26,7 @@ contract SwapScript is BaseScript {
 
         // Execute swap
         swapRouter.swapExactTokensForTokens({
-            amountIn: 1e18,
+            amountIn: amountIn,
             amountOutMin: 0, // Very bad, but we want to allow for unlimited price impact
             zeroForOne: true,
             poolKey: poolKey,
