@@ -9,6 +9,25 @@ pool is calm, higher when the price moves, volume spikes or gas rises. Swaps tha
 price move pay a surcharge, new pools start with an anti-sniper launch fee, and liquidity added
 just to catch one swap pays it back when it leaves early.
 
+## 🌐 Deployments
+
+| Network | Chain ID | Hook | Uniswap v4 PoolManager |
+|---|---|---|---|
+| Ethereum | 1 | [`0xdCbB78943F2142E06232961275562bC142699Dc7`](https://etherscan.io/address/0xdCbB78943F2142E06232961275562bC142699Dc7) | `0x000000000004444c5dc75cB358380D2e3dE08A90` |
+| Arbitrum | 42161 | [`0x429C97dD475767B1B35e7FE230226bB16bEDDDC7`](https://arbiscan.io/address/0x429C97dD475767B1B35e7FE230226bB16bEDDDC7) | `0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32` |
+| BSC | 56 | [`0x3978F690Ce071BD9E97df3AC46aE86BAeFb31dc7`](https://bscscan.com/address/0x3978F690Ce071BD9E97df3AC46aE86BAeFb31dc7) | `0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF` |
+| Base | 8453 | [`0xff468FF5CAa7c4dF6264B54A3BA9d444aaaf5dc7`](https://basescan.org/address/0xff468FF5CAa7c4dF6264B54A3BA9d444aaaf5dc7) | `0x498581fF718922c3f8e6A244956aF099B2652b2b` |
+
+Libraries (same address on every network):
+
+| Library | Address |
+|---|---|
+| `BVCCFeeGovernance` | `0xFA863b1ab61AB8623F444C4D348B787deb0c7256` |
+| `BVCCLiquidityGuard` | `0x3f1cE3C5C396149051Ecb26913b9334A0f180832` |
+
+When creating a pool, use the hook address of your network and enable the dynamic fee: the hook
+only accepts dynamic-fee pools.
+
 ## ✨ What the hook does
 
 ### 📊 Dynamic LP fee
