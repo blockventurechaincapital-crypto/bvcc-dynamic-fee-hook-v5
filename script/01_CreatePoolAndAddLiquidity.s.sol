@@ -36,6 +36,11 @@ contract CreatePoolAndAddLiquidityScript is BaseScript, LiquidityHelpers {
         tickSpacing = int24(int256(vm.envOr("TICK_SPACING", uint256(60))));
         token0Amount = vm.envOr("AMOUNT0", token0Amount);
         token1Amount = vm.envOr("AMOUNT1", token1Amount);
+        // SQRT_PRICE: starting sqrtPriceX96 (token1 per token0). Set it to the market price, or
+        // arbitrageurs take the difference. RANGE_SPACINGS: half-width of the position in tick
+        // spacings (default 750).
+        startingPrice = uint160(vm.envOr("SQRT_PRICE", uint256(startingPrice)));
+        int24 halfWidth = int24(int256(vm.envOr("RANGE_SPACINGS", uint256(750))));
 
         PoolKey memory poolKey = PoolKey({
             currency0: currency0,
@@ -49,8 +54,8 @@ contract CreatePoolAndAddLiquidityScript is BaseScript, LiquidityHelpers {
 
         int24 currentTick = TickMath.getTickAtSqrtPrice(startingPrice);
 
-        tickLower = truncateTickSpacing((currentTick - 750 * tickSpacing), tickSpacing);
-        tickUpper = truncateTickSpacing((currentTick + 750 * tickSpacing), tickSpacing);
+        tickLower = truncateTickSpacing((currentTick - halfWidth * tickSpacing), tickSpacing);
+        tickUpper = truncateTickSpacing((currentTick + halfWidth * tickSpacing), tickSpacing);
 
         // Converts token amounts to liquidity units
         uint128 liquidity = LiquidityAmounts.getLiquidityForAmounts(
